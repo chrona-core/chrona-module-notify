@@ -20,9 +20,12 @@ async function fixture() {
   const alpha = testDirectory("alpha"), beta = testDirectory("beta");
   const directory = { modules: [...alpha.modules, ...beta.modules], tools: [...alpha.tools, ...beta.tools] };
   const calls: { target: string; key: string; callId: string; expectedTarget: { moduleId: string } }[] = [];
-  let unavailable = false, loseReceipt = false;
+  let unavailable = false, loseReceipt = false, followUpAllowed = true, authorizationOffline = false;
   const ports = { store, publicUrl: null, listModules: async () => { if (unavailable) throw new Error("directory offline"); return directory.modules; },
-    describeTools: async () => directory.tools,
+    describeTools: async () => directory.tools, authorizeFollowUp: async () => {
+      if (authorizationOffline) throw Error('Mind temporarily offline');
+      return followUpAllowed;
+    },
     call: async (target: string, _args: Record<string, unknown>, options: { key: string; expectedTarget: { moduleId: string } }) => {
       const existing = calls.find(call => call.target === target && call.key === options.key);
       if (existing) return { callId: existing.callId, status: "queued" };
@@ -35,12 +38,99 @@ async function fixture() {
   return { store, calls, directory,
     get notify() { return notify; },
     restart() { notify = createNotify(ports); },
+    revokeFollowUp() { followUpAllowed = false; },
+    authorizationOffline() { authorizationOffline = true; },
     unavailable(value: boolean) { unavailable = value; }, loseReceipt() { loseReceipt = true; },
     register(name: string, channel = name, id = `${name}-id`, hash = "h") { return notify.handle("channel", { channel, tool: "deliver", ready: true, at: at.toISOString() }, caller(name, id, hash), at); },
+    receiving(name: string, allowReceiving = true) {
+      const owner = { kind: 'owner', via: null } as const;
+      const { channels } = notify.handle('routing', {}, owner, at) as { channels: { name: string; receiveRevision: string }[] };
+      return notify.handle('routing', { receiveChannel: name, allowReceiving, receiveRevision: channels.find(channel => channel.name === name)?.receiveRevision }, owner, at);
+    },
+    select(primary: string) {
+      this.receiving(primary);
+      expect(notify.handle('routing', { primary }, { kind: 'owner', via: null }, at)).toMatchObject({ primary });
+    },
     send(key: string, name = "alpha") { return notify.handle("send", { key, level: "now", title: key, body: "body", responds: true }, caller(name), at) as { id: string; duplicate: boolean }; },
     async close() { store.close(); await rm(dir, { recursive: true, force: true }); },
   };
 }
+
+test('follow-up uses only the registered original channel, independent of the primary', async () => {
+  const f = await fixture();
+  try {
+    f.directory.modules.push({ name: 'mind', id: 'mind-id', status: 'active', activeHash: 'h' });
+    f.register('alpha'); f.register('beta'); f.select('alpha');
+    const send = (key: string) => f.notify.handle('send', { key, level: 'now', session: 'original-session',
+      followUpSource: 'beta-id', followUpHours: 24, title: 'Follow-up', body: 'Question' }, caller('mind'), at) as { id: string; error?: string };
+    expect(send('without-capability')).toMatchObject({ error: 'unavailable', reason: 'channel-unavailable' });
+    const quiet = new Date('2026-11-05T17:00:00Z');
+    const args = { key: 'quiet', level: 'now', session: 'original-session', followUpSource: 'beta-id', followUpHours: 24, title: 'Follow-up', body: 'Question' };
+    expect(f.notify.handle('send', args, caller('mind'), quiet)).toMatchObject({ error: 'unavailable', reason: 'quiet-hours' });
+    f.directory.tools.push({ target: 'beta.follow-up-status', moduleId: 'beta-id', inputSchema: {} });
+    const registration = { channel: 'beta', tool: 'deliver', ready: true, followUpCapable: true, binding: 'owner-one', at: at.toISOString() };
+    expect(f.notify.handle('channel', registration, caller('beta'), at)).toEqual({ ready: true });
+    expect(send('registered-but-disabled').error).toBe('unavailable');
+    f.receiving('beta');
+    const first = send('original');
+    expect(first.id).toBeString();
+    await f.notify.tick(at);
+    expect(f.calls.map(call => call.expectedTarget)).toEqual([{ moduleId: 'beta-id', hash: 'h' }]);
+    expect(f.notify.followUpAccess({ key: 'module:mind-id:original' }, caller('beta'))).toEqual({ allowed: true });
+    f.receiving('beta', false);
+    expect(f.notify.followUpAccess({ key: 'module:mind-id:original' }, caller('beta'))).toEqual({ allowed: false });
+    f.receiving('beta');
+    expect(f.notify.followUpAccess({ key: 'module:mind-id:original' }, caller('beta'))).toEqual({ allowed: false });
+    const upgraded = send('upgrade-before-dispatch');
+    const beta = f.directory.modules.find(module => module.id === 'beta-id')!;
+    beta.activeHash = 'new-hash';
+    await f.notify.tick(at);
+    expect(f.calls).toHaveLength(1);
+    expect(f.store.byId(upgraded.id)).toMatchObject({ status: 'failed' });
+    beta.activeHash = 'h';
+    f.notify.handle('channel', registration, caller('beta'), at);
+    const second = send('rebound');
+    f.notify.handle('channel', { ...registration, binding: 'owner-two' }, caller('beta'), at);
+    await f.notify.tick(at);
+    expect(f.calls).toHaveLength(1);
+    expect(f.store.byId(second.id)).toMatchObject({ status: 'failed' });
+    expect(f.notify.followUpStatus({ key: 'original' }, caller('unrelated'))).toMatchObject({ status: 'missing' });
+    f.receiving('beta');
+    const revoked = send('revoked-before-dispatch');
+    f.receiving('beta', false);
+    expect(f.notify.followUpStatus({ key: 'revoked-before-dispatch' }, caller('mind'))).toMatchObject({ status: 'failed' });
+    f.receiving('beta');
+    await f.notify.tick(at);
+    expect(f.store.byId(revoked.id)).toMatchObject({ status: 'failed' });
+    const paused = send('paused-before-dispatch');
+    f.revokeFollowUp();
+    await f.notify.tick(at);
+    expect(f.calls).toHaveLength(1);
+    expect(f.store.byId(paused.id)).toMatchObject({ status: 'failed', last_error: 'Mind no longer authorizes this follow-up' });
+  } finally { await f.close(); }
+});
+
+test('temporarily unavailable follow-up authorization yields the next batch to ordinary notifications', async () => {
+  const f = await fixture();
+  try {
+    f.directory.modules.push({ name: 'mind', id: 'mind-id', status: 'active', activeHash: 'h' });
+    f.directory.tools.push({ target: 'beta.follow-up-status', moduleId: 'beta-id', inputSchema: {} });
+    await f.notify.refresh();
+    f.notify.handle('channel', { channel: 'beta', tool: 'deliver', ready: true, followUpCapable: true, binding: 'owner-one', at: at.toISOString() }, caller('beta'), at);
+    f.receiving('beta');
+    for (let i = 0; i < 50; i++) {
+      const queuedAt = new Date(at.getTime() - Math.floor(i / 5) * 86_400_000);
+      expect(f.notify.handle('send', { key: `blocked-${i}`, level: 'now', session: 'original', followUpSource: 'beta-id', followUpHours: 24, title: 'Follow-up', body: 'Question' }, caller('mind'), queuedAt)).toHaveProperty('id');
+    }
+    expect(f.notify.handle('send', { key: 'over-cap', level: 'now', session: 'original', followUpSource: 'beta-id', followUpHours: 24, title: 'Follow-up', body: 'Question' }, caller('mind'), at)).toMatchObject({ error: 'unavailable', reason: 'daily-cap' });
+    const ordinary = f.notify.handle('send', { key: 'ordinary', level: 'web', title: 'Ordinary', body: 'Body' }, caller('beta'), new Date(at.getTime() + 1)) as { id: string };
+    f.authorizationOffline();
+    const now = new Date(at.getTime() + 1);
+    await f.notify.tick(now);
+    await f.notify.tick(now);
+    expect(f.store.byId(ordinary.id)).toMatchObject({ status: 'sent', channel: 'in_app' });
+  } finally { await f.close(); }
+});
 
 test("two external channel owners: repeated registration, pause/resume, deletion, replacement and unreadable directory", async () => {
   const f = await fixture();
@@ -51,6 +141,7 @@ test("two external channel owners: repeated registration, pause/resume, deletion
     expect(f.store.get("channel:alpha")).toBe(first);
     expect(f.register("beta")).toEqual({ ready: true });
     expect(f.register("beta", "alpha")).toMatchObject({ error: "forbidden" });
+    f.select('alpha');
     const a = f.send("same"), b = f.send("same", "beta");
     expect(a.id).not.toBe(b.id);
     expect(f.send("same").duplicate).toBe(true);
@@ -58,10 +149,9 @@ test("two external channel owners: repeated registration, pause/resume, deletion
     expect(f.calls.map(call => call.target)).toEqual(["alpha.deliver", "alpha.deliver"]);
     f.directory.modules[0]!.status = "paused";
     const c = f.send("only-beta"); await f.notify.tick(at);
-    expect(f.calls.at(-1)!.target).toBe("beta.deliver");
+    expect(f.calls).toHaveLength(2);
     expect(f.store.get("channel:alpha")).toBe(first);
-    f.notify.result({ callId: f.calls.at(-1)!.callId, status: "succeeded", output: { outcome: "accepted", receiptRef: "beta-1" } }, at);
-    expect(f.store.byId(c.id)!.status).toBe("sent");
+    expect(f.store.byId(c.id)).toMatchObject({ status: 'sent', channel: 'in_app' });
     f.directory.modules[0]!.status = "active";
     f.send("alpha-resumed"); await f.notify.tick(at);
     expect(f.calls.at(-1)!.target).toBe("alpha.deliver");
@@ -76,14 +166,14 @@ test("two external channel owners: repeated registration, pause/resume, deletion
     expect(f.store.get("channel:beta")).not.toBeNull();
     expect(f.register("alpha")).toMatchObject({ error: "forbidden" });
     await f.notify.tick(at);
-    expect(f.calls.at(-1)!.target).toBe("beta.deliver");
+    expect(f.calls).toHaveLength(count);
   } finally { await f.close(); }
 });
 
 test.each(["tool description", "schema documentation"])("channel continues across a %s upgrade and ignores legacy stored hashes", async change => {
   const f = await fixture();
   try {
-    f.register("alpha");
+    f.register("alpha"); f.select('alpha');
     const channel = JSON.parse(f.store.get("channel:alpha")!);
     expect(channel).not.toHaveProperty("contractHash");
     f.store.set("channel:alpha", JSON.stringify({ ...channel, contractHash: "old-contract" }));
@@ -110,7 +200,7 @@ test.each(["tool description", "schema documentation"])("channel continues acros
 test.each(["unknown", "malformed", "enqueue-lost"])("%s is terminal uncertain across restart and late receipts never create a new attempt", async mode => {
   const f = await fixture();
   try {
-    f.register("alpha"); if (mode === "enqueue-lost") f.loseReceipt();
+    f.register("alpha"); f.select('alpha'); if (mode === "enqueue-lost") f.loseReceipt();
     const sent = f.send("one"); await f.notify.tick(at);
     const call = f.calls[0]!;
     if (mode !== "enqueue-lost") f.notify.result({ callId: call.callId, status: mode === "unknown" ? "unknown" : "succeeded", output: { outcome: "rejected" }, error: "receipt lost" }, at);
@@ -126,7 +216,7 @@ test.each(["unknown", "malformed", "enqueue-lost"])("%s is terminal uncertain ac
 test("interrupted attempt uses its persisted original target instead of changed channel registration", async () => {
   const f = await fixture();
   try {
-    f.register("alpha"); const sent = f.send("interrupted"); await f.notify.tick(at);
+    f.register("alpha"); f.select('alpha'); const sent = f.send("interrupted"); await f.notify.tick(at);
     const row = f.store.byId(sent.id)!;
     // Crash after enqueue, before its acknowledgement was persisted.
     f.store.update(row.id, { call_id: null });
@@ -142,10 +232,32 @@ test("interrupted attempt uses its persisted original target instead of changed 
   } finally { await f.close(); }
 });
 
+test('legacy approval attempt with a lost enqueue receipt is never replayed with a different payload', async () => {
+  const f = await fixture();
+  try {
+    const owner = { kind: 'owner', via: null } as const;
+    f.notify.handle('channel', { channel: 'alpha', tool: 'deliver', ready: true, at: at.toISOString(), approvalCapable: true, binding: 'alpha-account' }, caller('alpha'), at);
+    f.select('alpha');
+    const { approvalRevision } = f.notify.handle('routing', {}, owner, at) as { approvalRevision: string };
+    f.notify.handle('routing', { allowApprovals: true, approvalRevision }, owner, at);
+    const notice = f.notify.handle('approval', { approval: 'approval-id', title: 'Owner approval', action: 'modify_external' }, { kind: 'kernel' }, at) as { id: string };
+    await f.notify.tick(at);
+    expect(f.calls).toHaveLength(1);
+    const key = `attempt:${notice.id}:1`;
+    const legacy = JSON.parse(f.store.get(key)!);
+    delete legacy.includeApproval;
+    f.store.set(key, JSON.stringify(legacy));
+    f.store.update(notice.id, { call_id: null });
+    f.restart(); await f.notify.tick(new Date(at.getTime() + 61_000));
+    expect(f.calls).toHaveLength(1);
+    expect(f.store.byId(notice.id)).toMatchObject({ status: 'uncertain' });
+  } finally { await f.close(); }
+});
+
 test("interrupted delivery cannot resume against a same-name reinstalled module", async () => {
   const f = await fixture();
   try {
-    f.register("alpha"); const sent = f.send("before-reinstall"); await f.notify.tick(at);
+    f.register("alpha"); f.select('alpha'); const sent = f.send("before-reinstall"); await f.notify.tick(at);
     f.store.update(sent.id, { call_id: null });
     f.directory.modules[0]!.id = "alpha-reinstalled";
     f.directory.tools[0]!.moduleId = "alpha-reinstalled";
@@ -163,6 +275,7 @@ test.each(["input", "output", "missing"])("channel length, callback ownership an
   const f = await fixture();
   try {
     expect(f.register("alpha", "a".repeat(120))).toEqual({ ready: true });
+    f.select('a'.repeat(120));
     expect(f.register("alpha", "a".repeat(121))).toMatchObject({ error: "invalid" });
     expect(f.register("alpha", "bad/name")).toMatchObject({ error: "invalid" });
     expect(f.register("alpha", "valid", "alpha-id", "old-code")).toMatchObject({ error: "forbidden" });

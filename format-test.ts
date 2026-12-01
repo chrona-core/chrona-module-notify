@@ -28,7 +28,15 @@ function harness(store: Store) {
 }
 async function fresh(name: string) { const dir = join(root, name); await mkdir(dir); return dir; }
 const message = (key: string, extra = {}) => ({ key, level: "now", title: "Trending", body: "## Repos\n- [repo](https://github.com/a/b)", ...extra });
-const ready = async (h: ReturnType<typeof harness>) => { await h.notify.refresh(); return h.handle("channel", { channel: "chrona_qqbot", tool: "deliver", ready: true, at: noon.toISOString() }); };
+const ready = async (h: ReturnType<typeof harness>) => {
+  await h.notify.refresh();
+  const result = h.handle("channel", { channel: "chrona_qqbot", tool: "deliver", ready: true, at: noon.toISOString() });
+  const owner = { kind: 'owner', via: null } as const;
+  const { channels } = h.notify.handle('routing', {}, owner, noon) as { channels: { receiveRevision: string }[] };
+  h.notify.handle('routing', { receiveChannel: 'chrona_qqbot', allowReceiving: true, receiveRevision: channels[0]!.receiveRevision }, owner, noon);
+  h.notify.handle('routing', { primary: 'chrona_qqbot' }, { kind: 'owner', via: null }, noon);
+  return result;
+};
 try {
   // Send → durable row → stop → reopen → dispatch → real channel result semantics.
   const dir = await fresh("restart");
@@ -67,7 +75,7 @@ try {
     assert.equal(store.byKey("plain")!.status, "uncertain"); assert.equal(h.calls.length, 3);
   } finally { store.close(); }
 
-  // Strict format handling (including duplicate keys), no Markdown slicing, old text truncation.
+  // Strict format handling (including duplicate keys), no silent truncation for either format.
   store = openStore(await fresh("validation")); h = harness(store);
   try {
     for (const format of ["html", "Markdown", "", null, 2, false, {}, []]) {
@@ -82,7 +90,7 @@ try {
     assert.equal(store.byId(exact.id)!.body.length, 4000);
     assert.equal(h.handle("send", message("exact", { format: "html" })).error, "invalid");
     const text = h.handle("send", message("long-text", { body: "x".repeat(5000), title: "x".repeat(300) }));
-    assert.equal(store.byId(text.id)!.body.length, 4000); assert.equal(store.byId(text.id)!.title.length, 200); assert.equal(store.byId(text.id)!.format, "text");
+    assert.equal(text.error, "invalid"); assert.equal(store.byKey("long-text"), null);
   } finally { store.close(); }
 
   // Budget/quiet/web routing is identical, digest always explicitly text for mixed sources.
@@ -167,12 +175,15 @@ try {
   process.env.CHRONA_DATA = sdkDir;
   let mod: Awaited<ReturnType<typeof startModule>> | undefined;
   try {
-    const start = () => startModule("index.ts", { stubs: { "modules.list": () => ({ items: testDirectory().modules, nextCursor: null }), "modules.describe": () => ({ items: testDirectory().tools, nextCursor: null }), "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }) } });
+    const start = () => startModule("index.ts", { stubs: { "modules.list": () => ({ items: testDirectory().modules, nextCursor: null }), "modules.tools": () => ({ items: testDirectory().tools, nextCursor: null }), "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }) } });
     mod = await start();
     let n = 0;
-    const tool = (id: string, args: Record<string, unknown>) => mod!.send({ trigger: { kind: "tool", id, args, firedAt: new Date(noon.getTime() + n++ * 1000).toISOString(), caller: id === "channel" ? channelOwner : kernel }, now: noon.toISOString(), params: {} });
+    const tool = (id: string, args: Record<string, unknown>) => mod!.send({ trigger: { kind: "tool", id, args, firedAt: new Date(noon.getTime() + n++ * 1000).toISOString(), caller: id === "routing" ? { kind: 'owner', via: null } : id === "channel" ? channelOwner : kernel }, now: noon.toISOString(), params: {} });
     assert.equal((await tool("send", message("sdk-bad", { format: "html" }))).result!.result.error, "invalid");
     await tool("channel", { channel: "chrona_qqbot", tool: "deliver", ready: true, at: noon.toISOString() });
+    const routing = await tool('routing', {});
+    await tool('routing', { receiveChannel: 'chrona_qqbot', allowReceiving: true, receiveRevision: routing.result.result.channels[0].receiveRevision });
+    await tool('routing', { primary: 'chrona_qqbot' });
     const queued = await tool("send", message("sdk-md", { format: "markdown", responds: true }));
     const id = queued.result!.result.id;
     const deliveries = () => mod!.calls.filter((c: { params: { target?: unknown } }) => targetName(c.params.target) === "qq.deliver");

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { createScriptSandbox } from "../../../../../../integrations/src/steward/script-sandbox";
+import { createScriptSandbox } from "../Chrona/packages/host/src/runtime/script-sandbox";
 import { openStore } from "./store";
 
 const now = "2026-10-21T04:00:00.000Z";

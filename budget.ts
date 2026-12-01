@@ -13,21 +13,26 @@ function localParts(now: Date, timezone: string) {
 /** Notifications answering the user's own request are keyed with this prefix and never use the proactive budget. */
 export const RESPONSE_KEY_PREFIX = "response:";
 export function localDayKey(now: Date, timezone: string): string { return localParts(now, timezone).day; }
-export function routeNotification(level: Level, ctx: Pick<Settings, "dailyCap" | "quietHours" | "timezone"> & {
+type RoutingContext = Pick<Settings, "dailyCap" | "quietHours" | "timezone"> & {
   sentToday: number; now: Date; urgent: boolean;
   /** The user is waiting for this (it answers something they asked): not an interruption, so no cap or quiet hours. */
   responds?: boolean;
-}): "send" | "fold" | "web" {
-  if (level === "web") return "web";
-  if (ctx.responds) return "send";
-  if (level === "digest" || ctx.sentToday >= ctx.dailyCap) return "fold";
+};
+export function notificationRoute(level: Level, ctx: RoutingContext) {
+  if (level === "web") return { route: "web" } as const;
+  if (ctx.responds) return { route: "send" } as const;
+  if (level === "digest") return { route: "fold", reason: "digest" } as const;
+  if (ctx.sentToday >= ctx.dailyCap) return { route: "fold", reason: "daily-cap" } as const;
   if (ctx.quietHours && !ctx.urgent) {
     const { start, end } = ctx.quietHours;
     const { time } = localParts(ctx.now, ctx.timezone);
     const quiet = start > end ? time >= start || time < end : time >= start && time < end;
-    if (quiet) return "fold";
+    if (quiet) return { route: "fold", reason: "quiet-hours" } as const;
   }
-  return "send";
+  return { route: "send" } as const;
+}
+export function routeNotification(level: Level, ctx: RoutingContext) {
+  return notificationRoute(level, ctx).route;
 }
 /** A digest covers what was folded before its own send time; later folds wait for the next day's digest. */
 export function foldedBeforeDigest(foldedAt: Date, ctx: { digestAt: string; timezone: string; now: Date }): boolean {
@@ -60,13 +65,18 @@ export function deliveryStatus(outcome: DeliveryOutcome, attempts: number) {
   return outcome.outcome === "accepted" ? "sent" : outcome.outcome === "uncertain" ? "uncertain" : outcome.retryable && attempts < 6 ? "queued" : "failed";
 }
 export const retryDelayMs = (attempts: number) => Math.min(21_600_000, 60_000 * 2 ** (attempts - 1));
-const validTime = (text: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(text);
+export const validTime = (text: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(text);
+export const validDailyCap = (value: number) => Number.isInteger(value) && value >= 0 && value <= 50;
+export const parseDailyCap = (text: string) => /^\d+$/.test(text.trim()) ? Number(text) : null;
+export function validTimezone(timezone: string) {
+  if (typeof timezone !== "string" || timezone.length === 0 || timezone.length > 80) return false;
+  try { new Intl.DateTimeFormat("en", { timeZone: timezone }).format(new Date()); } catch { return false; }
+  return true;
+}
 function validQuietHours(value: Settings["quietHours"]) {
   if (value === null) return true;
   return typeof value === "object" && Object.keys(value).sort().join(",") === "end,start" && validTime(value.start) && validTime(value.end);
 }
 export function validSettings(value: Settings) {
-  if (typeof value.timezone !== "string" || value.timezone.length === 0 || value.timezone.length > 80) return false;
-  try { new Intl.DateTimeFormat("en", { timeZone: value.timezone }).format(new Date()); } catch { return false; }
-  return Number.isInteger(value.dailyCap) && value.dailyCap >= 0 && value.dailyCap <= 50 && validTime(value.digestAt) && validQuietHours(value.quietHours);
+  return validTimezone(value.timezone) && validDailyCap(value.dailyCap) && validTime(value.digestAt) && validQuietHours(value.quietHours);
 }

@@ -37,6 +37,10 @@ async function fixture() {
   const create = () => createNotify(ports), notify = create();
   await notify.refresh();
   expect(notify.handle("channel", { channel: "transport", tool: "deliver", ready: true, at: morning.toISOString() }, transport, morning)).toEqual({ ready: true });
+  const sender = { kind: 'owner', via: null } as const;
+  const { channels } = notify.handle('routing', {}, sender, morning) as { channels: { receiveRevision: string }[] };
+  notify.handle('routing', { receiveChannel: 'transport', allowReceiving: true, receiveRevision: channels[0]!.receiveRevision }, sender, morning);
+  expect(notify.handle('routing', { primary: 'transport' }, { kind: 'owner', via: null }, morning)).toMatchObject({ primary: 'transport' });
   store.set("settings", JSON.stringify({ dailyCap: 100, timezone: "UTC", digestAt: "09:00", quietHours: null }));
   const send = (key: string, level = "now", at = morning) => notify.handle("send", { key, title: key, body: `Body ${key}`, level, responds: level === "now" }, moduleCaller, at);
   return { store, notify, create, calls, statuses, send,

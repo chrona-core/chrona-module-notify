@@ -1,7 +1,6 @@
 import { strict as assert } from "node:assert";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-// @ts-expect-error Chrona supplies the test kernel at run time.
 import { startModule, paths } from "chrona/testing";
 import { testDirectory } from "./test-directory";
 import { verifyStoredData } from "./test-storage";
@@ -42,10 +41,10 @@ function activityRecords(args: Record<string, unknown>) {
 }
 const deliveries = () => (module.calls as Call[]).filter(call => call.method === "call" && targetName(call.params.target) === "qq.deliver");
 const directoryCalls = (target?: string) => (module.calls as Call[]).filter(call => call.method === "call"
-  && (target ? targetName(call.params.target) === target : ["modules.list", "modules.describe"].includes(targetName(call.params.target)))).length;
+  && (target ? targetName(call.params.target) === target : ["modules.list", "modules.tools"].includes(targetName(call.params.target)))).length;
 async function until(condition: () => boolean) { for (let i = 0; i < 200 && !condition(); i++) await new Promise(resolve => setTimeout(resolve, 10)); assert.ok(condition()); }
 try {
-  module = await startModule("index.ts", { stubs: { "modules.list": listModules, "modules.describe": () => directoryPage(directory.tools), "activity.records": activityRecords, "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }) } });
+  module = await startModule("index.ts", { stubs: { "modules.list": listModules, "modules.tools": () => directoryPage(directory.tools), "activity.records": activityRecords, "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }) } });
   // Hold the startup directory refresh open: counts must complete independently, without another directory call.
   await until(() => startupDirectoryEntered);
   const beforeCounts = directoryCalls();
@@ -85,10 +84,10 @@ try {
 
   // Successful status calls still force a complete directory refresh.
   for (let i = 0; i < 2; i++) {
-    const beforeList = directoryCalls("modules.list"), beforeDescribe = directoryCalls("modules.describe");
+    const beforeList = directoryCalls("modules.list"), beforeDescribe = directoryCalls("modules.tools");
     await tool("status", {});
     assert.equal(directoryCalls("modules.list"), beforeList + 1);
-    assert.equal(directoryCalls("modules.describe"), beforeDescribe + 1);
+    assert.equal(directoryCalls("modules.tools"), beforeDescribe + 1);
   }
   // Each send schedules a tick; a settled notification proves that pass completed its refresh.
   async function cacheTick(key: string) {
@@ -102,23 +101,27 @@ try {
     assert.ok(sent);
   }
   for (let i = 0; i < 3; i++) {
-    const beforeList = directoryCalls("modules.list"), beforeDescribe = directoryCalls("modules.describe");
+    const beforeList = directoryCalls("modules.list"), beforeDescribe = directoryCalls("modules.tools");
     await cacheTick(`cache-${i}`);
     assert.equal(directoryCalls("modules.list"), beforeList + 1);
-    assert.equal(directoryCalls("modules.describe"), beforeDescribe);
+    assert.equal(directoryCalls("modules.tools"), beforeDescribe);
   }
-  const beforeVersionList = directoryCalls("modules.list"), beforeVersionDescribe = directoryCalls("modules.describe");
+  const beforeVersionList = directoryCalls("modules.list"), beforeVersionDescribe = directoryCalls("modules.tools");
   const originalHash = directory.modules[0]!.activeHash;
   directory.modules[0]!.activeHash = "updated-version";
   await cacheTick("cache-version");
   assert.equal(directoryCalls("modules.list"), beforeVersionList + 1);
-  assert.equal(directoryCalls("modules.describe"), beforeVersionDescribe + 1);
+  assert.equal(directoryCalls("modules.tools"), beforeVersionDescribe + 1);
   directory.modules[0]!.activeHash = originalHash;
 
   // Once qq reports ready, a send goes out as an async qq.deliver call, and its result settles the receipt.
   const qq = { kind: "module", module: "qq", moduleId: "qq-id", hash: "h" };
   assert.equal((await tool("channel", { channel: "other", tool: "missing", ready: true, at: now() }, qq)).result.result.error, "forbidden");
   assert.deepEqual((await tool("channel", { channel: "chrona_qqbot", tool: "deliver", ready: true, at: now() }, qq)).result.result, { ready: true });
+  const owner = { kind: 'owner', via: null };
+  const { channels } = (await tool('routing', {}, owner)).result.result;
+  await tool('routing', { receiveChannel: 'chrona_qqbot', allowReceiving: true, receiveRevision: channels[0].receiveRevision }, owner);
+  assert.equal((await tool('routing', { primary: 'chrona_qqbot' }, { kind: 'owner', via: null })).result.result.primary, 'chrona_qqbot');
   await tool("send", { key: "k2", level: "now", title: "Ping", body: "Body", responds: true });
   await until(() => deliveries().length === 1);
   const call = deliveries()[0]!;

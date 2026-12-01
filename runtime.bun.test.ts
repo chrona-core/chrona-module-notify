@@ -48,17 +48,67 @@ test.each([
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
+test('a recovered channel access receipt authorizes approvals independently of ordinary routing', async () => {
+  const dir = await mkdtemp('/tmp/notify-channel-access-'), store = openStore(dir);
+  const directory = testDirectory('transport');
+  directory.modules.push({ id: 'notify-id', name: 'notify', status: 'active', activeHash: 'notify-hash' });
+  const requests: string[] = [];
+  let approved = false;
+  const deliveries: Record<string, unknown>[] = [];
+  const ports = { store, publicUrl: null, listModules: async () => directory.modules, describeTools: async () => directory.tools,
+    requestChannelAccess: async (key: string) => {
+      requests.push(key);
+      if (requests.length === 1) throw Error('Enqueue response lost');
+      return { callId: 'access', status: 'waiting' };
+    },
+    status: async (callId: string) => approved
+      ? { callId, status: 'succeeded', output: { decision: 'approved' } }
+      : { callId, status: 'waiting', output: { approval: 'original-approval' } },
+    call: async (_target: string, args: Record<string, unknown>) => {
+      deliveries.push(args);
+      return { callId: 'delivery', status: 'succeeded', output: { outcome: 'accepted', receiptRef: 'receipt' } };
+    },
+  };
+  try {
+    let notify = createNotify(ports);
+    await notify.refresh();
+    const channel = { channel: 'transport', binding: 'bound-account' };
+    notify.handle('channel', { ...channel, tool: 'deliver', ready: true, at: at.toISOString(), approvalCapable: true, requestAccess: true }, owner, at);
+    await notify.tick(at);
+    expect(notify.handle('approval-access', channel, owner, at)).toEqual({ allowed: false });
+    notify = createNotify(ports);
+    await notify.tick(new Date(at.getTime() + 1000));
+    expect(requests).toEqual([requests[0]!, requests[0]!]);
+    const later = new Date(at.getTime() + 7 * 86_400_000);
+    await notify.tick(later);
+    expect(notify.handle('approval-access', channel, owner, later)).toEqual({ allowed: false });
+    approved = true;
+    await notify.tick(later);
+    expect(requests).toHaveLength(2);
+    expect(notify.handle('approval-access', channel, owner, at)).toEqual({ allowed: true });
+    const ordinary = notify.handle('send', { key: 'ordinary', level: 'now', title: 'Ordinary', body: 'Body', responds: true }, kernel, at) as { id: string };
+    notify.handle('approval', { approval: 'pending-approval', title: 'Permission', action: 'modify_external' }, kernel, at);
+    await notify.tick(later);
+    expect(store.byId(ordinary.id)).toMatchObject({ status: 'sent', channel: 'in_app' });
+    expect(deliveries).toEqual([expect.objectContaining({ approval: 'pending-approval', binding: 'bound-account' })]);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 test("channel registration is owned, idempotent and calls only the registering module; without a ready channel notifications go to the web", async () => {
   const dir = await mkdtemp("/tmp/chrona-notify-channels-"), store = openStore(dir);
   const calls: { target: string; args: Record<string, unknown> }[] = [];
   const directory = testDirectory("transport");
+  let failOnce = false;
   const ports = { store, publicUrl: null, listModules: async () => directory.modules, describeTools: async () => directory.tools, call: async (target: string, args: Record<string, unknown>) => {
-    calls.push({ target, args }); return { callId: `c${calls.length}`, status: "succeeded", output: { outcome: "accepted", receiptRef: "receipt" } };
+    calls.push({ target, args });
+    const output = failOnce ? { outcome: 'rejected', retryable: true, error: 'temporary' } : { outcome: 'accepted', receiptRef: 'receipt' };
+    failOnce = false;
+    return { callId: `c${calls.length}`, status: 'succeeded', output };
   }, status: async () => ({ callId: "unused", status: "pending" }) };
   let notify = createNotify(ports);
   await notify.refresh();
   const handle = (tool: string, args: Record<string, unknown>, caller: Caller = kernel) => notify.handle(tool, args, caller, at);
-  const registration = { channel: "chrona_qqbot", tool: "deliver", ready: true, at: at.toISOString() };
+  const registration = { channel: "chrona_qqbot", tool: "deliver", ready: true, at: at.toISOString(), approvalCapable: true, binding: "bound-owner" };
   try {
     // An old readiness-only record is not a registration: the web takes it until the channel registers.
     store.set("channel:chrona_qqbot", JSON.stringify({ ready: true, at: at.getTime() }));
@@ -72,7 +122,23 @@ test("channel registration is owned, idempotent and calls only the registering m
     expect(handle("channel", registration, owner)).toEqual({ ready: true });
     expect(handle("channel", registration, { ...owner, module: "imposter", moduleId: "other" })).toMatchObject({ error: "forbidden" });
     expect(handle("channel", { ...registration, ready: false, at: "2026-01-01T00:00:00Z" }, owner)).toEqual({ ignored: true });
-    // Durable registration survives a notify process restart, without knowing this transport's name; a legacy queued row uses it.
+    const user = { kind: 'owner', via: null } as const;
+    handle('send', { key: 'web-by-default', level: 'now', title: 'Default', body: 'Body', responds: true });
+    await notify.tick(at);
+    expect(calls).toHaveLength(0);
+    expect(store.byKey('web-by-default')).toMatchObject({ channel: 'in_app', status: 'sent' });
+    const channel = (handle('routing', {}, user) as { channels: { receiveRevision: string }[] }).channels[0]!;
+    expect(handle('routing', { primary: 'chrona_qqbot' }, user)).toMatchObject({ error: 'invalid' });
+    handle('routing', { receiveChannel: 'chrona_qqbot', allowReceiving: true, receiveRevision: channel.receiveRevision }, user);
+    const route = handle('routing', { primary: 'chrona_qqbot' }, user) as { approvalRevision: string };
+    expect(route).toMatchObject({ primary: 'chrona_qqbot', approvalsAllowed: false });
+    const access = { channel: 'chrona_qqbot', binding: registration.binding };
+    expect(handle('approval-access', access, owner)).toEqual({ allowed: false });
+    expect(handle('routing', { allowApprovals: true, approvalRevision: route.approvalRevision }, user)).toMatchObject({ approvalsAllowed: true });
+    expect(handle('approval-access', access, owner)).toEqual({ allowed: true });
+    expect(handle('approval-access', access, { ...owner, hash: 'stale' })).toEqual({ allowed: false });
+    expect(handle('approval-access', { ...access, binding: 'replacement-owner' }, owner)).toEqual({ allowed: false });
+    // Durable registration and preference survive a Notify process restart.
     handle("import", { rows: JSON.stringify([{ id: "legacy", idempotencyKey: "old", title: "Old", level: "now", status: "queued", channel: "chrona_qqbot", createdAt: at.toISOString() }]) });
     notify = createNotify(ports);
     await notify.tick(at);
@@ -80,9 +146,21 @@ test("channel registration is owned, idempotent and calls only the registering m
     expect(store.byKey("old")).toMatchObject({ status: "sent", channel: "chrona_qqbot", attempts: 1 });
     expect(handle("status", {})).toMatchObject({ chat: { channel: "chrona_qqbot", bound: true } });
     handle("channel", { ...registration, ready: false }, owner);
+    expect(handle('approval-access', access, owner)).toEqual({ allowed: false });
     handle("send", { key: "unready", level: "now", title: "Wait", body: "Body", responds: true });
     await notify.tick(at);
     expect(calls).toHaveLength(1);
     expect(store.byKey("unready")).toMatchObject({ status: "sent", channel: "in_app" });
+    handle('channel', registration, owner);
+    failOnce = true;
+    handle('send', { key: 'failed-on-original-binding', level: 'now', title: 'Original', body: 'Body', responds: true });
+    await notify.tick(at);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.args).toMatchObject({ binding: registration.binding });
+    const later = new Date(at.getTime() + 60_000);
+    handle('channel', { ...registration, binding: 'rebound', at: later.toISOString() }, owner);
+    await notify.tick(later);
+    expect(calls).toHaveLength(2);
+    expect(store.byKey('failed-on-original-binding')).toMatchObject({ status: 'sent', channel: 'in_app' });
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });

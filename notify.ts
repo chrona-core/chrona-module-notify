@@ -1,26 +1,33 @@
-import { composeDigest, deliveryStatus, foldedBeforeDigest, isDigestDue, localDayKey, RESPONSE_KEY_PREFIX, retryDelayMs, routeNotification, validSettings, type DeliveryOutcome, type Level, type Settings } from "./budget";
+import { composeDigest, deliveryStatus, foldedBeforeDigest, isDigestDue, localDayKey, RESPONSE_KEY_PREFIX, retryDelayMs, notificationRoute, routeNotification, validSettings, type DeliveryOutcome, type Level, type Settings } from "./budget";
 import type { Format, Row, Store } from "./store";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { callbackReady, type Directory, type ModuleIdentity, type Callback } from "./registry";
 import { approvalNoticeBody } from "./approval";
 import { lifecycleNotice } from "./lifecycle";
-import { parseSettingsForm, settingsForm } from "./settings-page";
+import { parseSettingsForm, settingsForm } from "./settings-form";
 
 // Built-in modules run standalone: these mirror Chrona's contract (caller, call replies).
-export type Caller = { kind: "module"; module: string; moduleId: string; hash: string } | { kind: "provider"; runId: string } | { kind: "owner"; via: string | null } | { kind: "kernel" };
+export type Caller = { kind: "module"; module: string; moduleId: string; hash: string } | { kind: "owner"; via: string | null } | { kind: "kernel" };
 type CallReply = { callId: string; status: string; output?: unknown; error?: string };
 export type CallResult = { callId: string; status: "succeeded" | "failed" | "unknown"; output?: unknown; error?: string };
 type Ports = {
   store: Store; publicUrl: string | null;
   listModules(): Promise<ModuleIdentity[]>;
   describeTools(): Promise<Callback[]>;
-  call(target: string, args: Record<string, unknown>, options: { mode: "async"; key: string; reply: boolean; expectedTarget: { moduleId: string } }): Promise<CallReply>;
+  call(target: string, args: Record<string, unknown>, options: { mode: "async"; key: string; reply: boolean; expectedTarget: { moduleId: string; hash?: string } }): Promise<CallReply>;
   status(callId: string): Promise<CallReply>;
+  authorizeFollowUp?(moduleId: string, key: string, session: string): Promise<boolean>;
+  requestChannelAccess?(key: string, channel: RegisteredChannel): Promise<CallReply>;
+  channelAccessStatus?(key: string): Promise<CallReply | undefined>;
+  withdrawChannelAccess?(approval: string, reason: string): Promise<void>;
 };
 type Args = Record<string, unknown>;
 type ImportedArgs = Args & { idempotencyKey: string; title: string };
-type Channel = { module: string; moduleId: string; tool: string; ready: boolean; at: number; revision: string; invalid?: boolean };
-type Attempt = Channel & { name: string };
+type Channel = { module: string; moduleId: string; tool: string; ready: boolean; at: number; revision: string; approvalCapable?: boolean; requestAccess?: boolean; followUpCapable?: boolean; binding?: string; hash?: string; invalid?: boolean };
+type RegisteredChannel = Channel & { name: string };
+type Attempt = RegisteredChannel & { includeApproval?: boolean };
+type FollowUpRoute = RegisteredChannel & { hours: number; receiving: string };
+type PendingChannelAccess = { key: string; version: string; requestKey?: string; expiresAt?: string; callId?: string };
 const text = (value: unknown) => typeof value === "string" && value.length ? value : null;
 const iso = (ms: number | null) => ms === null ? null : new Date(ms).toISOString();
 const DAY = 86_400_000;
@@ -31,8 +38,8 @@ function formatOf(value: unknown): Format | null {
 function formatError(args: Args) {
   const format = formatOf(args.format);
   if (!format) return { error: "invalid", message: "format must be text or markdown" };
-  if (format === "markdown" && (String(args.body ?? "").length > 4000 || String(args.title ?? "").length > 200))
-    return { error: "invalid", message: "Markdown exceeds storage limit (body 4000, title 200 UTF-16 code units); send a complete shorter message" };
+  if (String(args.body ?? "").length > 4000 || String(args.title ?? "").length > 200)
+    return { error: "invalid", message: "Notification exceeds storage limit (body 4000, title 200 UTF-16 code units); send a complete shorter message" };
   return null;
 }
 
@@ -52,15 +59,23 @@ class NotifyRuntime {
   private readonly base: string;
   private readonly callPort: Ports["call"];
   private readonly statusPort: Ports["status"];
+  private readonly authorizeFollowUp: Ports['authorizeFollowUp'];
+  private readonly requestChannelAccess: Ports['requestChannelAccess'];
+  private readonly channelAccessStatus: Ports['channelAccessStatus'];
+  private readonly withdrawChannelAccess: Ports['withdrawChannelAccess'];
   private readonly listModules: Ports["listModules"];
   private readonly describeTools: Ports["describeTools"];
   private fingerprint: string | null = null;
   private directory: Directory = { modules: [], tools: [] };
-  constructor({ store, publicUrl, call, status, listModules, describeTools }: Ports) {
+  constructor({ store, publicUrl, call, status, listModules, describeTools, authorizeFollowUp, requestChannelAccess, channelAccessStatus, withdrawChannelAccess }: Ports) {
     this.store = store;
     this.base = (publicUrl ?? "").replace(/\/$/, "");
     this.callPort = call;
     this.statusPort = status;
+    this.authorizeFollowUp = authorizeFollowUp;
+    this.requestChannelAccess = requestChannelAccess;
+    this.channelAccessStatus = channelAccessStatus;
+    this.withdrawChannelAccess = withdrawChannelAccess;
     this.listModules = listModules;
     this.describeTools = describeTools;
   }
@@ -88,14 +103,105 @@ class NotifyRuntime {
   private channels() {
     return (this.store.db.query("SELECT key, value FROM kv WHERE key LIKE 'channel:%' ORDER BY key").all() as { key: string; value: string }[])
       .map(row => {
-        const { module, moduleId, tool, ready, at, revision, invalid } = JSON.parse(row.value) as Channel;
-        return { name: row.key.slice(8), module, moduleId, tool, ready, at, revision, invalid };
+        const { module, moduleId, tool, ready, at, revision, invalid, approvalCapable, requestAccess, followUpCapable, binding, hash } = JSON.parse(row.value) as Channel;
+        return { name: row.key.slice(8), module, moduleId, tool, ready, at, revision, invalid, approvalCapable, requestAccess, followUpCapable, binding, hash };
       })
       .filter(channel => channel.module && channel.moduleId && channel.tool);
   }
+  private receiving(channel: RegisteredChannel): string | undefined {
+    const stored = this.store.get(`receiving:${channel.name}`);
+    if (!stored) return;
+    const grant = JSON.parse(stored) as { moduleId: string; binding?: string; revision: string } | null;
+    if (grant?.moduleId === channel.moduleId && grant.binding === channel.binding) return grant.revision;
+  }
+  private followUpReady(channel: RegisteredChannel) {
+    return channel.followUpCapable && channel.binding && this.receiving(channel) && this.usable(channel) && this.directory.modules.some(module =>
+      module.id === channel.moduleId && module.activeHash === channel.hash) && this.directory.tools.some(tool =>
+      tool.moduleId === channel.moduleId && (tool.label ?? tool.target) === `${channel.module}.follow-up-status`);
+  }
+  private primaryChannel(channels: RegisteredChannel[]) {
+    const saved = this.store.get('primary-channel');
+    if (!saved) return undefined;
+    const selected = JSON.parse(saved) as Pick<RegisteredChannel, 'name' | 'moduleId' | 'binding'> | null;
+    return selected ? channels.find(channel => channel.name === selected.name && channel.moduleId === selected.moduleId && channel.binding === selected.binding && this.receiving(channel)) : undefined;
+  }
   private channelFor(row: Row) {
     const channels = this.channels().filter(channel => this.usable(channel));
-    return row.channel !== "in_app" ? channels.find(channel => channel.name === row.channel) : channels[0];
+    const followUp = this.store.get(`follow-up:${row.id}`);
+    if (followUp) {
+      const route = JSON.parse(followUp) as FollowUpRoute;
+      return channels.find(channel => channel.name === route.name && channel.moduleId === route.moduleId && channel.revision === route.revision && channel.hash === route.hash && this.receiving(channel) === route.receiving && this.followUpReady(channel));
+    }
+    if (row.channel !== 'in_app') {
+      const attempted = row.attempts ? this.store.get(`attempt:${row.id}:${row.attempts}`) : null;
+      const previous = attempted ? JSON.parse(attempted) as Attempt : null;
+      return channels.find(channel => channel.name === row.channel && (row.approval_id ? this.approvalAllowed(channel) : row.responds && row.recipient || this.receiving(channel)) && (!previous ||
+        channel.moduleId === previous.moduleId && channel.binding === previous.binding));
+    }
+    if (row.recipient && row.responds && row.module_id) return channels.find(channel => channel.moduleId === row.module_id);
+    if (row.approval_id) return channels.find(channel => this.approvalAllowed(channel));
+    return this.primaryChannel(channels);
+  }
+  private routing(args: Args) {
+    if ([args.primary, args.allowApprovals, args.receiveChannel, args.retryAccess].filter(value => value !== undefined).length > 1) return { error: 'invalid', message: 'Save one routing change at a time' };
+    const channels = this.channels();
+    if (args.retryAccess !== undefined) {
+      const channel = channels.find(entry => entry.name === args.retryAccess && entry.revision === args.receiveRevision && entry.requestAccess && this.usable(entry));
+      if (!channel) return { error: 'invalid', message: 'Select a current channel to request access again' };
+      this.store.set(this.channelAccessKey(channel), 'null');
+    }
+    if (args.receiveChannel !== undefined) {
+      const channel = channels.find(entry => entry.name === args.receiveChannel);
+      if (!channel || typeof args.allowReceiving !== 'boolean' || channel.revision !== args.receiveRevision || args.allowReceiving && !this.usable(channel)) {
+        return { error: 'invalid', message: 'Select a current channel to change receiving permission' };
+      }
+      this.store.db.transaction(() => {
+        if (args.allowReceiving) {
+          if (!this.receiving(channel)) this.store.set(`receiving:${channel.name}`, JSON.stringify({ moduleId: channel.moduleId, binding: channel.binding, revision: randomUUID() }));
+        } else {
+          if (this.primaryChannel(channels)?.name === channel.name) {
+            this.store.set('primary-channel', 'null');
+          }
+          if (this.store.get('approval-channel') === JSON.stringify([channel.moduleId, channel.hash, channel.revision])) this.store.set('approval-channel', 'null');
+          this.store.set(`receiving:${channel.name}`, 'null');
+          this.store.set(`approval-channel:${channel.name}`, 'null');
+          if (channel.requestAccess) this.store.set(this.channelAccessKey(channel), 'done');
+        }
+      })();
+    }
+    if (args.primary !== undefined) {
+      const target = channels.find(channel => channel.name === args.primary && this.receiving(channel) && this.usable(channel));
+      if (args.primary !== 'in_app' && !target) return { error: 'invalid', message: 'Select Web or a ready registered notification channel' };
+      this.store.set('primary-channel', target ? JSON.stringify({ name: target.name, moduleId: target.moduleId, binding: target.binding }) : 'null');
+    }
+    if (args.allowApprovals !== undefined) {
+      if (typeof args.allowApprovals !== 'boolean') return { error: 'invalid', message: 'Approval access must be enabled or disabled' };
+      const channel = channels.find(entry => entry.revision === args.approvalRevision && entry.approvalCapable && entry.hash && entry.binding && this.usable(entry));
+      const receiving = channel && this.receiving(channel);
+      if (!channel || !receiving || args.allowApprovals && channel.requestAccess) return { error: 'invalid', message: 'Select a current channel that accepts manual approval settings' };
+      this.store.db.transaction(() => {
+        if (this.store.get('approval-channel') === JSON.stringify([channel.moduleId, channel.hash, channel.revision])) this.store.set('approval-channel', 'null');
+        this.store.set(`approval-channel:${channel.name}`, args.allowApprovals ? JSON.stringify([channel.moduleId, channel.hash, channel.binding, receiving]) : 'null');
+        if (!args.allowApprovals && channel.requestAccess) this.store.set(this.channelAccessKey(channel), 'done');
+      })();
+    }
+    const primary = this.primaryChannel(channels);
+    const authorized = channels.find(channel => this.approvalAllowed(channel));
+    const configurable = primary?.approvalCapable && !primary.requestAccess && primary.binding && this.usable(primary) ? primary : undefined;
+    return { primary: primary?.name ?? 'in_app', channels: channels.map(channel => ({ name: channel.name, moduleId: channel.moduleId, ready: this.usable(channel), receiving: !!this.receiving(channel), receiveRevision: channel.revision })),
+      approvalRevision: (authorized ?? configurable)?.revision ?? null, approvalsAllowed: !!authorized };
+  }
+  private approvalAllowed(channel: RegisteredChannel) {
+    const current = this.channels().find(entry => entry.name === channel.name);
+    if (!current?.approvalCapable || !current.binding || current.binding !== channel.binding || current.hash !== channel.hash ||
+      current.moduleId !== channel.moduleId || !this.usable(current) || !this.directory.modules.some(module => module.id === current.moduleId && module.activeHash === current.hash)) return false;
+    const receiving = this.receiving(current);
+    return Boolean(receiving && (this.store.get(`approval-channel:${current.name}`) === JSON.stringify([current.moduleId, current.hash, current.binding, receiving]) ||
+      this.store.get('approval-channel') === JSON.stringify([current.moduleId, current.hash, current.revision])));
+  }
+  private approvalAccess(args: Args, caller: Caller) {
+    const channel = this.channels().find(entry => entry.name === args.channel);
+    return { allowed: Boolean(channel && caller.kind === 'module' && channel.name === args.channel && channel.moduleId === caller.moduleId && channel.hash === caller.hash && channel.binding === args.binding && this.approvalAllowed(channel)) };
   }
   private view(row: Row) {
     return { id: row.id, moduleId: row.module_id, sessionId: row.session_id, level: row.level, channel: row.channel, status: row.status === "sending" ? "queued" : row.status,
@@ -112,11 +218,11 @@ class NotifyRuntime {
     return { trusted, moduleId: caller.kind === "module" ? caller.moduleId : trusted ? text(args.module) : null,
       app: caller.kind === "module" ? caller.module : trusted ? text(args.app) : null };
   }
-  private requestedLevel(args: Args, moduleId: string | null, responds: boolean, settings: Settings, now: Date): { requested: Level; route: "send" | "fold" | "web" } {
+  private requestedLevel(args: Args, moduleId: string | null, responds: boolean, settings: Settings, now: Date) {
     const negative = moduleId ? (this.store.db.query("SELECT COUNT(*) AS n FROM notifications WHERE module_id = ? AND feedback = 'not_useful' AND created_at >= ?").get(moduleId, now.getTime() - 30 * DAY) as { n: number }).n : 0;
     const requested = args.level as Level;
     const level: Level = !responds && negative >= 2 && requested === "now" ? "digest" : requested;
-    return { requested, route: routeNotification(level, { ...settings, now, urgent: args.urgent === true, sentToday: this.sentToday(now, settings), responds }) };
+    return { requested, ...notificationRoute(level, { ...settings, now, urgent: args.urgent === true, sentToday: this.sentToday(now, settings), responds }) };
   }
   private send(args: Args, caller: Caller, now: Date) {
     const invalid = formatError(args);
@@ -125,14 +231,23 @@ class NotifyRuntime {
     const key = this.sendKey(args, caller), existing = this.store.byKey(key);
     if (existing) return { id: existing.id, status: this.view(existing).status, duplicate: true };
     const { trusted, moduleId, app } = this.sender(caller, args), responds = args.responds === true || key.startsWith(RESPONSE_KEY_PREFIX);
-    const settings = this.store.settings(), { requested, route } = this.requestedLevel(args, moduleId, responds, settings, now), session = text(args.session);
+    const settings = this.store.settings(), { requested, route, reason } = this.requestedLevel(args, moduleId, responds, settings, now), session = text(args.session);
+    const followUp = args.followUpSource !== undefined;
+    const hours = Number(args.followUpHours);
+    const mind = followUp && caller.kind === 'module' && this.directory.modules.some(entry =>
+      entry.name === 'mind' && entry.id === caller.moduleId && entry.status === 'active' && entry.activeHash === caller.hash);
+    const target = followUp && Number.isInteger(hours) && hours >= 1 && hours <= 168 && mind && session && !responds && args.urgent !== true && args.level === 'now' && route === 'send' && this.channels().find(channel =>
+      channel.moduleId === args.followUpSource && this.followUpReady(channel));
+    if (followUp && route !== 'send') return { error: 'unavailable', reason: reason ?? 'web-only', message: 'Notification preferences defer this follow-up' };
+    if (followUp && !target) return { error: 'unavailable', reason: 'channel-unavailable', message: 'The original conversation channel cannot receive follow-ups' };
     const row = this.store.db.transaction(() => {
       const inserted = this.store.insert({ key, module_id: moduleId, app, session_id: session, approval_id: trusted ? text(args.approval) : null, scoped: args.scoped === true ? 1 : 0,
         level: requested, web: route === "web" ? 1 : 0, responds: responds ? 1 : 0, status: route === "fold" ? "folded" : "queued",
-        title: String(args.title).slice(0, 200), body: String(args.body).slice(0, 4000), format: formatOf(args.format)!, recipient: text(args.recipient),
-        link: session ? `${this.base}/sessions/${session}` : moduleId ? `${this.base}/apps/${moduleId}` : null, created_at: now.getTime() });
+        title: String(args.title), body: String(args.body), format: formatOf(args.format)!, recipient: text(args.recipient),
+        link: trusted && typeof args.approval === 'string' ? `${this.base}/today` : session ? app === "chat" ? `${this.base}/chat?conversation=${encodeURIComponent(session)}` : `${this.base}/chat` : moduleId ? `${this.base}/modules/${encodeURIComponent(moduleId)}` : null, created_at: now.getTime() });
       // Subject module_id and key prefixes do not establish who originated a notice.
       this.store.set(`source:${inserted.id}`, caller.kind === "module" ? "module" : "kernel");
+      if (target) this.store.set(`follow-up:${inserted.id}`, JSON.stringify({ ...target, hours, receiving: this.receiving(target)! } satisfies FollowUpRoute));
       return inserted;
     })();
     return { id: row.id, status: this.view(row).status, duplicate: false };
@@ -154,11 +269,22 @@ class NotifyRuntime {
       this.finish(row, { outcome: "uncertain", error: "Original delivery target is unavailable or changed; verify its receipt" }, attempts, now);
       return;
     }
+    if (row.approval_id && (channel.includeApproval === undefined || channel.includeApproval && !this.approvalAllowed(channel))) {
+      this.finish(row, { outcome: 'uncertain', error: 'Original approval delivery requires its existing receipt' }, attempts, now);
+      return;
+    }
+    const followUp = this.store.get(`follow-up:${row.id}`);
+    if (followUp && !this.channelFor(row)) {
+      this.finish(row, { outcome: "uncertain", error: "Original follow-up route changed; verify its receipt" }, attempts, now);
+      return;
+    }
     const args: Args = { key: row.key, title: row.title, body: row.body, format: row.format, ...(row.link ? { link: row.link } : {}), ...(row.recipient ? { recipient: row.recipient } : {}),
-      ...(row.approval_id ? { approval: row.approval_id, scoped: row.scoped === 1 } : {}) };
+      ...(channel.binding ? { binding: channel.binding } : {}),
+      ...(followUp ? { followUpKey: this.followUpKey(row), followUpSession: row.session_id, followUpHours: (JSON.parse(followUp) as FollowUpRoute).hours } : {}),
+      ...(row.approval_id && channel.includeApproval ? { approval: row.approval_id, scoped: row.scoped === 1 } : {}) };
     try {
       // Async with the attempt in the key: a repeat after a crash returns the same call instead of sending twice.
-      const reply = await this.callPort(`${channel.module}.${channel.tool}`, args, { mode: "async", key: `deliver:${row.id}:${attempts}`, reply: true, expectedTarget: { moduleId: channel.moduleId } });
+      const reply = await this.callPort(`${channel.module}.${channel.tool}`, args, { mode: "async", key: `deliver:${row.id}:${attempts}`, reply: true, expectedTarget: { moduleId: channel.moduleId, ...(followUp || channel.includeApproval ? { hash: channel.hash } : {}) } });
       this.store.update(row.id, { call_id: reply.callId });
       if (["succeeded", "failed", "unknown"].includes(reply.status)) this.result({ ...reply, status: reply.status as CallResult["status"] }, now);
     } catch (error) {
@@ -186,11 +312,29 @@ class NotifyRuntime {
       const row = this.store.byId(candidate.id);
       if (!row || row.status !== "queued" || (row.next_attempt_at ?? Infinity) > now.getTime() || !this.deliverable(row, kernelFactsReady) || this.digestBlocked(row, settings, now)) continue;
       const attempts = row.attempts + 1;
+      if (this.store.get(`follow-up:${row.id}`)) {
+        try {
+          if (!await this.checkFollowUp(row)) {
+            this.finish(row, { outcome: 'rejected', retryable: false, error: 'Mind no longer authorizes this follow-up' }, attempts, now);
+            continue;
+          }
+        } catch (error) {
+          console.error(JSON.stringify({ component: 'notify', event: 'follow_up_authorization_unavailable', id: row.id, error: String(error) }));
+          this.store.db.query("UPDATE notifications SET next_attempt_at = ? WHERE id = ? AND status = 'queued'").run(now.getTime() + 60_000, row.id);
+          continue;
+        }
+      }
       // The channel is chosen when sending: no registered, ready channel falls back to the web.
       const channel = this.channelFor(row);
-      if (row.web || !channel?.ready) { this.deliverInApp(row, attempts, now); continue; }
+      if (row.web || !channel?.ready) {
+        if (this.store.get(`follow-up:${row.id}`)) {
+          this.finish(row, { outcome: 'rejected', retryable: false, error: 'Original conversation channel is unavailable' }, attempts, now);
+        } else this.deliverInApp(row, attempts, now);
+        continue;
+      }
       this.store.db.transaction(() => {
-        this.store.set(`attempt:${row.id}:${attempts}`, JSON.stringify(channel satisfies Attempt));
+        const attempt: Attempt = { ...channel, ...(row.approval_id ? { includeApproval: Boolean(this.approvalAllowed(channel)) } : {}) };
+        this.store.set(`attempt:${row.id}:${attempts}`, JSON.stringify(attempt));
         this.store.update(row.id, { channel: channel.name, status: "sending", attempts, call_id: null, call_at: now.getTime() });
       })();
       await this.dispatch({ ...row, channel: channel.name }, attempts, now);
@@ -242,6 +386,37 @@ class NotifyRuntime {
     return { settings };
   }
   private settings(args: Args, now: Date) {
+    if (args.action === "read" || args.action === "write") {
+      if (args.action === "write") {
+        if (!args.values || typeof args.values !== "object" || Array.isArray(args.values)) return { error: "invalid", message: "通知设置格式无效" };
+        const values = { ...args.values } as Args;
+        const primary = values.primaryChannel;
+        delete values.primaryChannel;
+        const form = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, typeof value === "number" ? String(value) : value]));
+        const settings = parseSettingsForm({ ...settingsForm(this.store.settings()), ...form });
+        if (!settings || !validSettings(settings)) return { error: "invalid", message: "通知设置无效，请检查每日上限、时区和时间" };
+        const saved = this.store.db.transaction(() => {
+          if (primary !== undefined) {
+            const routed = this.routing({ primary });
+            if ("error" in routed) return routed;
+          }
+          return this.settings({ settings: JSON.stringify(settings) }, now);
+        })();
+        if ("error" in saved) return saved;
+      }
+      const settings = this.store.settings(), routing = this.routing({});
+      if ("error" in routing) return routing;
+      const options = [{ value: "in_app", label: "Web" }, ...routing.channels.filter(channel => channel.ready && channel.receiving).map(channel => ({ value: channel.name, label: channel.name }))];
+      return { version: 1, sections: [{ id: "delivery", title: "通知偏好", fields: [
+        { key: "daily-cap", kind: "number", label: "每日通知上限", min: 0, max: 50, step: 1, required: true },
+        { key: "timezone", kind: "string", label: "时区", required: true },
+        { key: "digest-at", kind: "string", label: "摘要时间", placeholder: "09:00", required: true },
+        { key: "quiet-start", kind: "string", label: "免打扰开始", placeholder: "23:00" },
+        { key: "quiet-end", kind: "string", label: "免打扰结束", placeholder: "08:00" },
+      ] }, { id: "routing", title: "发送渠道", fields: [{ key: "primaryChannel", kind: "select", label: "默认渠道", options }],
+        banners: [{ tone: routing.approvalsAllowed ? "success" : "info", text: routing.approvalsAllowed ? "渠道已获审批权限" : "未授予渠道审批权限" }] }],
+        values: { ...settingsForm(settings), "daily-cap": settings.dailyCap, primaryChannel: routing.primary } };
+    }
     if (args.settings === undefined) return { settings: this.store.settings() };
     let value: unknown;
     try { value = JSON.parse(String(args.settings)); } catch { return { error: "invalid", message: "settings must be JSON" }; }
@@ -321,10 +496,114 @@ class NotifyRuntime {
     if (owner?.activeHash !== caller.hash || !callbackReady(this.directory, caller.moduleId, caller.module, tool))
       return { error: "forbidden", message: "Delivery tool must belong to the active caller and accept the notification protocol; register again after fixing it" };
     const unchanged = !previous?.invalid && previous?.module === caller.module && previous.moduleId === caller.moduleId
-      && previous.tool === tool && previous.ready === (args.ready === true);
+      && previous.tool === tool && previous.ready === (args.ready === true) && previous.approvalCapable === (args.approvalCapable === true || undefined)
+      && previous.followUpCapable === (args.followUpCapable === true || undefined)
+      && (args.approvalCapable !== true && args.followUpCapable !== true || previous.hash === caller.hash && previous.binding === args.binding);
     const revision = unchanged ? previous.revision! : randomUUID();
-    this.store.set(`channel:${name}`, JSON.stringify({ module: caller.module, moduleId: caller.moduleId, tool, ready: args.ready === true, at, revision } satisfies Channel));
+    this.store.set(`channel:${name}`, JSON.stringify({ module: caller.module, moduleId: caller.moduleId, tool, ready: args.ready === true, at, revision, ...(args.approvalCapable === true || args.followUpCapable === true ? { hash: caller.hash, binding: typeof args.binding === 'string' ? args.binding : undefined } : {}),
+      ...(args.approvalCapable === true ? { approvalCapable: true, requestAccess: args.requestAccess === true } : {}), ...(args.followUpCapable === true ? { followUpCapable: true } : {}) } satisfies Channel));
     return { ready: args.ready === true };
+  }
+  private channelAccessKey(channel: RegisteredChannel) {
+    return `channel-access:${createHash('sha256').update(JSON.stringify([channel.name, channel.moduleId, channel.hash, channel.binding])).digest('hex')}`;
+  }
+  private async channelAccessReceipt(pending: PendingChannelAccess) {
+    if (pending.callId) return this.statusPort(pending.callId);
+    return this.channelAccessStatus?.(pending.requestKey ?? `${pending.key}:${pending.version}:${pending.expiresAt}`);
+  }
+  private async reconcileChannelAccess() {
+    if (!this.requestChannelAccess) return;
+    const version = this.directory.modules.find(module => module.name === 'notify')?.activeHash;
+    if (!version) return;
+    const prefix = 'channel-access-pending:';
+    const channels = new Map(this.channels().map(channel => [channel.name, channel]));
+    const slots = this.store.db.query("SELECT key FROM kv WHERE key LIKE 'channel-access-pending:%' AND value <> 'null'").all() as { key: string }[];
+    const names = new Set([...channels.keys(), ...slots.map(slot => slot.key.slice(prefix.length))]);
+    for (const name of names) {
+      const slot = `${prefix}${name}`, channel = channels.get(name);
+      const key = channel && this.directory.modules.some(module => module.id === channel.moduleId && module.activeHash === channel.hash)
+        ? this.channelAccessKey(channel) : undefined;
+      let pending = JSON.parse(this.store.get(slot) ?? 'null') as PendingChannelAccess | null;
+      try {
+        if (pending && pending.version !== version) {
+          // The kernel withdraws requests when their originating application version changes.
+          this.store.set(slot, 'null');
+          pending = null;
+        }
+        if (pending && (pending.key !== key || !channel?.requestAccess || this.store.get(pending.key) === 'done' || pending.expiresAt)) {
+          let receipt = await this.channelAccessReceipt(pending);
+          if (receipt && ['queued', 'running', 'unknown'].includes(receipt.status)) continue;
+          if (receipt?.status === 'waiting') {
+            const approval = (receipt.output as { approval?: string } | undefined)?.approval;
+            if (!approval || !this.withdrawChannelAccess) continue;
+            await this.withdrawChannelAccess(approval, pending.expiresAt ? 'Replaced by an access request without a deadline' : 'Original channel access request is no longer current');
+            receipt = await this.channelAccessReceipt(pending);
+            if (!receipt || ['queued', 'running', 'waiting', 'unknown'].includes(receipt.status)) continue;
+          }
+          // Carry forward an explicit decision from a legacy timed request, if it was already decided.
+          const decision = (receipt?.output as { decision?: string } | undefined)?.decision;
+          if (pending.expiresAt && receipt?.status === 'succeeded' && decision === 'approved' && pending.key === key && this.store.get(pending.key) !== 'done') {
+            pending.callId = receipt.callId;
+          } else {
+            if (decision === 'denied') this.store.set(pending.key, 'done');
+            this.store.set(slot, 'null');
+            pending = null;
+          }
+        }
+        if (!channel || !key || !channel.requestAccess || !channel.approvalCapable || !channel.binding || !this.usable(channel) ||
+          this.approvalAllowed(channel) || this.store.get(key) === 'done') continue;
+        if (!pending) {
+          pending = { key, version, requestKey: `${key}:${randomUUID()}` };
+          // Save the request identity before enqueue so a lost reply reuses it.
+          this.store.set(slot, JSON.stringify(pending));
+        }
+        const receipt = pending.callId ? await this.statusPort(pending.callId) : await this.requestChannelAccess(pending.requestKey!, channel);
+        const call = receipt.status === 'succeeded' && receipt.output === undefined ? await this.statusPort(receipt.callId) : receipt;
+        if (call.status !== 'succeeded' && call.status !== 'failed') {
+          this.store.set(slot, JSON.stringify({ ...pending, callId: call.callId }));
+          continue;
+        }
+        const decision = (call.output as { decision?: string } | undefined)?.decision;
+        if (decision === 'approved') await this.refresh(false);
+        const current = this.channels().find(entry => entry.name === name);
+        const matches = current?.requestAccess && this.channelAccessKey(current) === key && this.store.get(key) !== 'done';
+        if (decision === 'approved' && matches && !this.usable(current)) continue;
+        if (call.status !== 'succeeded') console.error(JSON.stringify({ component: 'notify', event: 'channel_access_request_settled', channel: name, status: call.status, error: call.error }));
+        this.store.db.transaction(() => {
+          if (call.status === 'succeeded' && decision === 'approved' && matches &&
+            this.directory.modules.some(module => module.id === current.moduleId && module.activeHash === current.hash)) {
+            const receiving = this.receiving(current) ?? randomUUID();
+            this.store.set(`receiving:${name}`, JSON.stringify({ moduleId: current.moduleId, binding: current.binding, revision: receiving }));
+            this.store.set(`approval-channel:${name}`, JSON.stringify([current.moduleId, current.hash, current.binding, receiving]));
+          }
+          this.store.set(key, 'done');
+          this.store.set(slot, 'null');
+        })();
+      } catch (error) {
+        console.error(JSON.stringify({ component: 'notify', event: 'channel_access_request_failed', channel: name, error: String(error) }));
+      }
+    }
+  }
+  private followUpKey(row: Row) { return row.key.slice(`module:${row.module_id}:`.length); }
+  private async checkFollowUp(row: Row) {
+    if (!row.module_id || !row.session_id) return false;
+    return await this.authorizeFollowUp?.(row.module_id, this.followUpKey(row), row.session_id) === true;
+  }
+  followUpAccess(args: Args, caller: Caller) {
+    const row = typeof args.key === 'string' ? this.store.byKey(args.key) : null;
+    const channel = row && ['sending', 'sent', 'uncertain'].includes(row.status) && this.store.get(`follow-up:${row.id}`) && this.channelFor(row);
+    return { allowed: caller.kind === 'module' && !!channel && caller.moduleId === channel.moduleId && caller.hash === channel.hash };
+  }
+  followUpStatus(args: Args, caller: Caller) {
+    const row = caller.kind === 'module' ? this.store.byKey(this.sendKey(args, caller)) : null;
+    const stored = row && this.store.get(`follow-up:${row.id}`);
+    if (!row || !stored) return { status: 'missing', key: row?.key, route: null };
+    const route = JSON.parse(stored) as FollowUpRoute;
+    const current = this.channels().find(channel => channel.name === route.name && channel.moduleId === route.moduleId);
+    if (!route.receiving || this.receiving(route) !== route.receiving || !current || current.revision !== route.revision || current.hash !== route.hash) {
+      return { status: 'failed', key: row.key, route: null };
+    }
+    return { status: this.view(row).status, key: row.key, route };
   }
   private list(args: Args) {
     const limit = Math.max(1, Math.min(50, Math.trunc(Number(args.limit)) || 20));
@@ -336,7 +615,7 @@ class NotifyRuntime {
   }
   private status(now: Date) {
     const settings = this.store.settings(), day = localDayKey(now, settings.timezone);
-    const channels = this.channels().filter(channel => this.usable(channel)), channel = channels.at(0);
+    const channel = this.primaryChannel(this.channels().filter(channel => this.usable(channel)));
     const sent = this.store.rows("SELECT * FROM notifications WHERE channel = ? AND responds = 0 AND sent_at >= ?", channel?.name ?? "in_app", now.getTime() - 2 * DAY).filter(row => localDayKey(new Date(row.sent_at!), settings.timezone) === day).length;
     return { chat: { channel: channel?.name ?? "in_app", bound: channel?.ready ?? false, sentToday: sent }, ...this.counts() };
   }
@@ -350,7 +629,7 @@ class NotifyRuntime {
     const row = this.store.byId(String(args.id));
     if (!row || row.status === "suppressed") return { error: "not_found", message: "Notification not found" };
     if (row.status !== "failed") return { error: "conflict", message: "Only failed notifications may be retried" };
-    this.store.update(row.id, { status: "queued", attempts: 0, next_attempt_at: now.getTime(), last_error: null, call_id: null });
+    this.store.update(row.id, { status: "queued", next_attempt_at: now.getTime(), last_error: null, call_id: null });
     return { notification: this.view(this.store.byId(row.id)!) };
   }
   private approval(args: Args, caller: Caller, now: Date) {
@@ -366,7 +645,7 @@ class NotifyRuntime {
   /** One routed tool call. Business errors are results, never throws: a throw counts as a module failure. */
   handle(tool: string, args: Args, caller: Caller, now: Date) {
     const handlers: Record<string, () => unknown> = {
-      send: () => this.send(args, caller, now), lifecycle: () => this.lifecycle(args, caller, now), approval: () => this.approval(args, caller, now), withdraw: () => this.withdraw(args, now), channel: () => this.channel(args, caller), list: () => this.list(args),
+      send: () => this.send(args, caller, now), lifecycle: () => this.lifecycle(args, caller, now), approval: () => this.approval(args, caller, now), withdraw: () => this.withdraw(args, now), channel: () => this.channel(args, caller), routing: () => this.routing(args), 'approval-access': () => this.approvalAccess(args, caller), list: () => this.list(args),
       "ui-settings": () => this.uiSettings(args, now), settings: () => this.settings(args, now), counts: () => this.counts(), status: () => this.status(now), feedback: () => this.feedback(args), retry: () => this.retry(args, now), configure: () => this.configure(args), import: () => this.importRows(args),
     };
     if (!Object.hasOwn(handlers, tool)) throw new Error(`Unknown tool ${tool}`);
@@ -374,6 +653,7 @@ class NotifyRuntime {
   }
   async tick(now: Date, kernelFactsReady = true) {
     await this.refresh(false);
+    await this.reconcileChannelAccess();
     await this.recover(now, kernelFactsReady);
     this.digest(now, kernelFactsReady);
     await this.deliverDue(now, kernelFactsReady);
@@ -383,5 +663,6 @@ class NotifyRuntime {
 /** Budget, registered channel callbacks and delivery receipts. */
 export function createNotify(ports: Ports) {
   const runtime = new NotifyRuntime(ports);
-  return { handle: runtime.handle.bind(runtime), result: runtime.result.bind(runtime), tick: runtime.tick.bind(runtime), refresh: runtime.refresh.bind(runtime) };
+  return { handle: runtime.handle.bind(runtime), result: runtime.result.bind(runtime), tick: runtime.tick.bind(runtime),
+    refresh: runtime.refresh.bind(runtime), followUpAccess: runtime.followUpAccess.bind(runtime), followUpStatus: runtime.followUpStatus.bind(runtime) };
 }
