@@ -5,7 +5,7 @@ import { startModule, paths } from "chrona/testing";
 import { testDirectory } from "./test-directory";
 import { verifyStoredData } from "./test-storage";
 
-type Call = { id: string; method: string; params: { target?: string; mode?: string; key?: string; args?: Record<string, unknown> } };
+type Call = { id: string; method: string; params: { target?: string; mode?: string; key?: string; args?: Record<string, unknown>; expectedTarget?: { moduleId: string; hash?: string } } };
 // Continuity checks must exercise the supplied store before using isolated business fixtures.
 verifyStoredData(paths.data);
 const fixture = await mkdtemp(join(paths.data, "author-"));
@@ -26,6 +26,10 @@ function directoryPage(items: unknown[]) {
   return { items, nextCursor: null };
 }
 let module!: Awaited<ReturnType<typeof startModule>>;
+const mind = { kind: "module", module: "mind", moduleId: "mind-id", hash: "mind-hash" };
+const proof = { receipt: "chrona_qq:original", acceptedAt: "2025-01-10T12:00:00.000Z", reply: { value: "start", receivedAt: "2025-01-10T13:00:00.000Z" }, coveredThrough: "2025-01-10T14:00:00.000Z" };
+const proofReads: unknown[] = [];
+let proofUnavailable = false;
 const kernel = { kind: "kernel" };
 // Delivery ticks use the wall clock. Events must stay due regardless of polling count or time of day.
 const now = () => new Date(Date.now() - 1000).toISOString();
@@ -44,7 +48,13 @@ const directoryCalls = (target?: string) => (module.calls as Call[]).filter(call
   && (target ? targetName(call.params.target) === target : ["modules.list", "modules.tools"].includes(targetName(call.params.target)))).length;
 async function until(condition: () => boolean) { for (let i = 0; i < 200 && !condition(); i++) await new Promise(resolve => setTimeout(resolve, 10)); assert.ok(condition()); }
 try {
-  module = await startModule("index.ts", { stubs: { "modules.list": listModules, "modules.tools": () => directoryPage(directory.tools), "activity.records": activityRecords, "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }) } });
+  module = await startModule("index.ts", { stubs: { "modules.list": listModules, "modules.tools": () => directoryPage(directory.tools), "activity.records": activityRecords, "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }),
+    "mind.follow-up-authorized": () => ({ allowed: true }),
+    "qq.follow-up-status": args => {
+      proofReads.push(args);
+      if (proofUnavailable) throw Error("Original route offline");
+      return proof;
+    } } });
   // Hold the startup directory refresh open: counts must complete independently, without another directory call.
   await until(() => startupDirectoryEntered);
   const beforeCounts = directoryCalls();
@@ -151,6 +161,41 @@ try {
   // Replies to the user (responds) do not count against the proactive daily budget.
   assert.deepEqual(status.chat, { channel: "chrona_qqbot", bound: true, sentToday: 0 });
   assert.deepEqual((await tool("counts", {}, { kind: "owner" })).result.result, { queued: status.queued, failed: status.failed });
+
+  directory.modules.push({ id: mind.moduleId, name: mind.module, activeHash: mind.hash, status: 'active' });
+  directory.tools.push({ target: 'qq.follow-up-status', moduleId: qq.moduleId, inputSchema: {} });
+  const original = { channel: 'chrona_qqbot', tool: 'deliver', ready: true, followUpCapable: true, at: now(), binding: 'original-account' };
+  assert.deepEqual((await tool('channel', original, qq)).result.result, { ready: true });
+  const route = (await tool('routing', {}, owner)).result.result.channels.find((channel: { name: string }) => channel.name === original.channel);
+  await tool('routing', { receiveChannel: original.channel, allowReceiving: true, receiveRevision: route.receiveRevision }, owner);
+  const configured = { dailyCap: 5, quietHours: null, timezone: 'UTC', digestAt: '23:59' };
+  await tool('settings', { settings: JSON.stringify(configured) });
+  const empty = { receipt: null, acceptedAt: null, reply: null, coveredThrough: null };
+  const follow = async (key: string, caller: unknown = mind) => (await tool('follow-up-status', { key }, caller)).result.result;
+  for (const status of ['sent', 'uncertain'] as const) {
+    const key = `follow-up-${status}`;
+    const count = deliveries().length;
+    assert.equal((await tool('send', { key, level: 'now', title: key, body: 'Only the original QQ owner', session: 'original-session',
+      followUpSource: qq.moduleId, followUpHours: 24 }, mind)).result.result.status, 'queued');
+    await until(() => deliveries().length === count + 1);
+    const delivery = deliveries().at(-1)!;
+    const evidence = status === 'sent' ? { status: 'succeeded', output: { outcome: 'accepted', receiptRef: proof.receipt } } : { status: 'unknown', error: 'Lost receipt' };
+    await module.send({ trigger: { kind: 'call_result', id: 'call', firedAt: now(), callId: delivery.id, target: 'qq.deliver', key: delivery.params.key, ...evidence }, now: now(), params: {} });
+    assert.deepEqual(await follow(key), { ...proof, status });
+    assert.deepEqual(proofReads.at(-1), { key: `module:${mind.moduleId}:${key}` });
+    const readsOnWire = (module.calls as Call[]).filter(call => targetName(call.params.target) === 'qq.follow-up-status');
+    assert.deepEqual(readsOnWire.at(-1)?.params.expectedTarget, { moduleId: qq.moduleId, hash: qq.hash });
+    const reads = proofReads.length;
+    assert.deepEqual(await follow(key, { ...mind, moduleId: 'unrelated-mind' }), { ...empty, status: 'missing' });
+    assert.equal(proofReads.length, reads);
+    proofUnavailable = true;
+    assert.deepEqual(await follow(key), { ...empty, status });
+    proofUnavailable = false;
+  }
+  const reads = proofReads.length;
+  await tool('channel', { ...original, at: new Date().toISOString(), ready: false }, qq);
+  assert.deepEqual(await follow('follow-up-sent'), { ...empty, status: 'failed' });
+  assert.equal(proofReads.length, reads);
 } finally {
   if (module) await module.stop();
   if (previousData === undefined) delete process.env.CHRONA_DATA; else process.env.CHRONA_DATA = previousData;

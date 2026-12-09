@@ -4,23 +4,20 @@
   "entry": "index.ts",
   "keepAlive": true,
   "effects": [],
-  "scopes": ["approvals:resolve", "activity:read"],
+  "admin": true,
   "uses": [
-    "approvals.request",
-    "approvals.withdraw",
-    "approvals.resolve",
-    "approvals.list",
+    "approvals.*",
+    "activity.*",
     "mind.follow-up-authorized",
     "modules.list",
     "modules.tools",
-    "activity.records",
-    "activity.facts",
-    "activity.ack",
-    "activity.withdrawals"
+    "qq.deliver",
+    "qq.follow-up-status"
   ],
   "tools": [
     {
       "name": "settings",
+      "agentTool": false,
       "description": "Read or update this notification app's private budget, quiet hours, timezone and digest time. Optional settings is a complete JSON settings object.",
       "visibility": [
         "owner"
@@ -113,6 +110,7 @@
     },
     {
       "name": "ui-settings",
+      "agentTool": false,
       "description": "Read or save notification preferences from string form fields; uses the same owner authority and validation as settings.",
       "visibility": [
         "owner"
@@ -256,6 +254,7 @@
     },
     {
       "name": "activity",
+      "agentTool": false,
       "description": "User-facing activity history from governed audit facts; owns wording, grouping and scan policy.",
       "visibility": [
         "kernel",
@@ -349,6 +348,7 @@
     },
     {
       "name": "send",
+      "agentTool": false,
       "policy": "ask",
       "description": "Queue a notification for the user. The budget decides now, digest or web; a repeated key is dropped.",
       "visibility": [
@@ -468,8 +468,35 @@
       }
     },
     {
+      "name": "receipt-status",
+      "agentTool": false,
+      "description": "Read the current delivery status of the caller's notification by its original send key.",
+      "visibility": ["modules"],
+      "readOnly": true,
+      "idempotent": true,
+      "retainInput": false,
+      "parameters": {
+        "type": "object",
+        "required": ["key"],
+        "properties": { "key": { "type": "string" }, "id": { "type": "string" } }
+      },
+      "output": {
+        "type": "object",
+        "required": ["id", "status", "sentAt", "lastError"],
+        "properties": {
+          "id": { "type": ["string", "null"] },
+          "status": { "type": "string" },
+          "sentAt": { "type": ["string", "null"] },
+          "lastError": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "channel",
-      "description": "Register the caller's local delivery tool and readiness. The delivery tool must be visible to modules; channel names belong to the registering module.",
+      "agentCallable": false,
+      "agentTool": false,
+      "description": "Register the caller's local delivery tool and readiness. The delivery tool must match Notify's uses. Channel names belong to the registering module.",
       "visibility": [
         "modules"
       ],
@@ -549,6 +576,7 @@
     },
     {
       "name": "routing",
+      "agentTool": false,
       "description": "Read or update notification routing. Use in_app for Web. To request channel access again, first read routing with no arguments, then pass the returned channel name as retryAccess and its receiveRevision. For QQ, use chrona_qqbot. The user still decides the new approval.",
       "visibility": ["owner"],
       "parameters": {
@@ -569,6 +597,7 @@
     },
     {
       "name": "approval-access",
+      "agentTool": false,
       "description": "Check whether this exact caller is the user-authorized approval channel.",
       "visibility": ["modules"],
       "readOnly": true,
@@ -577,6 +606,7 @@
     },
     {
       "name": "follow-up-access",
+      "agentTool": false,
       "description": "Verify the receiving grant and exact route of a queued original-conversation follow-up. Only its channel may query it.",
       "visibility": ["modules"],
       "readOnly": true,
@@ -585,6 +615,7 @@
     },
     {
       "name": "follow-up-status",
+      "agentTool": false,
       "description": "Read the caller's original conversation notification delivery receipt by its request key.",
       "visibility": ["modules"],
       "idempotent": true,
@@ -597,6 +628,8 @@
     },
     {
       "name": "approval-decision",
+      "agentCallable": false,
+      "agentTool": false,
       "description": "Forward a one-time owner decision from the authorized channel and account to the kernel.",
       "visibility": ["modules"],
       "parameters": { "type": "object", "required": ["channel", "binding", "approval", "decision"], "properties": { "channel": { "type": "string" }, "binding": { "type": "string" }, "approval": { "type": "string" }, "decision": { "type": "string", "enum": ["approve", "deny"] } } },
@@ -803,6 +836,7 @@
     },
     {
       "name": "feedback",
+      "agentTool": false,
       "description": "The user's feedback on a notification.",
       "visibility": [
         "kernel",
@@ -952,6 +986,7 @@
     },
     {
       "name": "retry",
+      "agentTool": false,
       "description": "Queue a failed notification again.",
       "visibility": [
         "kernel",

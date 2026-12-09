@@ -5,7 +5,7 @@ import { createScriptSandbox } from "../Chrona/packages/host/src/runtime/script-
 import { openStore } from "./store";
 
 const now = "2026-10-21T04:00:00.000Z";
-test.each([false, true])("Notify author tests preserve storage and pass repeatedly (existing preferences and fixtures: %s)", async existing => {
+test.each([false, true])("[NOTIFY-017] Notify author tests preserve storage and pass repeatedly (existing preferences and fixtures: %s)", async existing => {
   const root = await mkdtemp("/tmp/chrona-notify-continuity-");
   const data = join(root, "data");
   await mkdir(data);

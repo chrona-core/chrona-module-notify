@@ -42,6 +42,8 @@ async function tick() {
   finally { busy = false; }
 }
 on("tool", async (event: { id: string; args: Record<string, unknown>; caller?: Caller; now: string }) => {
+  const caller = event.caller ?? { kind: 'kernel' as const };
+  if (event.id === "receipt-status") return { result: notify.receiptStatus(event.args, caller) };
   if (event.id === "activity") return { result: await activityView((target, args) => applicationCall(target, args), event.args) };
   if (["channel", "routing", "approval-access", "approval-decision", "status"].includes(event.id) || event.id === 'send' && event.args.followUpSource !== undefined) {
     try { await notify.refresh(); }
@@ -50,7 +52,6 @@ on("tool", async (event: { id: string; args: Record<string, unknown>; caller?: C
       return { result: { error: "unavailable", message: "Could not check current channels; try again when the module directory is available" } };
     }
   }
-  const caller = event.caller ?? { kind: 'kernel' as const };
   const now = new Date(event.now);
   if (event.id === 'follow-up-access') return { result: notify.followUpAccess(event.args, caller) };
   if (event.id === 'follow-up-status') {

@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { startModule } from "chrona/testing";
 import { openStore } from "./store";
 import { composeDigest } from "./budget";
 import { createNotify, type Caller } from "./notify";
@@ -25,7 +28,7 @@ test.each([
   { name: "uncertain", statuses: ["uncertain", "uncertain"], queued: 0, failed: 2 },
   { name: "other statuses", statuses: ["sent", "folded", "suppressed"], queued: 0, failed: 0 },
   { name: "mixed", statuses: ["queued", "sending", "failed", "uncertain", "sent", "folded", "suppressed"], queued: 2, failed: 2 },
-])("counts and status use the same queue semantics: $name", async ({ statuses, queued, failed }) => {
+])("[NOTIFY-012] counts and status use the same queue semantics: $name", async ({ statuses, queued, failed }) => {
   const dir = await mkdtemp("/tmp/chrona-notify-counts-"), store = openStore(dir);
   let directoryCalls = 0;
   const notify = createNotify({ store, publicUrl: null,
@@ -45,6 +48,103 @@ test.each([
     expect(directoryCalls).toBe(0);
     expect(store.rows("SELECT * FROM notifications ORDER BY key")).toEqual(before);
     expect(store.db.query("SELECT * FROM kv").all()).toEqual([]);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("[NOTIFY-022] receipt-status reads current delivery status only for the sending module", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "notify-receipt-status-")), store = openStore(dir);
+  const unexpected = () => { throw new Error("Receipt status must not call the host"); };
+  const notify = createNotify({ store, publicUrl: null, listModules: unexpected, describeTools: unexpected, call: unexpected, status: unexpected });
+  const key = "same-key";
+  const args = { key, level: "web", title: "Notice", body: "Body" };
+  const other: Caller = { ...owner, moduleId: "other-id" };
+  const missing = { id: null, status: "missing", sentAt: null, lastError: null };
+  let module: Awaited<ReturnType<typeof startModule>> | undefined;
+  try {
+    const { id } = notify.handle("send", args, owner, at) as { id: string };
+    const { id: otherId } = notify.handle("send", args, other, at) as { id: string };
+    const conflictingKey = `module:${owner.moduleId}:other-owner`;
+    notify.handle("send", { ...args, key: conflictingKey, module: other.moduleId }, kernel, at);
+
+    const changes = store.db.query("SELECT total_changes() AS changes");
+    const before = changes.get();
+    expect(notify.receiptStatus({ key }, owner)).toEqual({ id, status: "queued", sentAt: null, lastError: null });
+    expect(notify.receiptStatus({ key }, other)).toEqual({ id: otherId, status: "queued", sentAt: null, lastError: null });
+    expect(notify.receiptStatus({ key, id }, other)).toEqual(missing);
+    expect(notify.receiptStatus({ key, id: "" }, owner)).toEqual(missing);
+    expect(notify.receiptStatus({ key: "unknown" }, owner)).toEqual(missing);
+    expect(notify.receiptStatus({ key: "other-owner" }, owner)).toEqual(missing);
+    for (const caller of [kernel, { kind: "owner", via: null } as const]) {
+      expect(notify.receiptStatus({ key: `module:${owner.moduleId}:${key}`, id }, caller)).toEqual(missing);
+    }
+    expect(changes.get()).toEqual(before);
+
+    for (const [stored, status, sentAt, lastError] of [
+      ["sending", "queued", null, null],
+      ["failed", "failed", null, "Channel rejected delivery"],
+      ["uncertain", "uncertain", null, "Delivery result lost"],
+      ["folded", "folded", null, null],
+      ["sent", "sent", at.toISOString(), null],
+    ] as const) {
+      store.update(id, { status: stored, sent_at: sentAt === null ? null : at.getTime(), last_error: lastError });
+      const beforeStatus = changes.get();
+      expect(notify.receiptStatus({ key, id }, owner)).toEqual({ id, status, sentAt, lastError });
+      expect(changes.get()).toEqual(beforeStatus);
+    }
+
+    const oldData = process.env.CHRONA_DATA;
+    process.env.CHRONA_DATA = dir;
+    try {
+      module = await startModule("index.ts", { stubs: { "modules.list": unexpected } });
+    } finally {
+      if (oldData === undefined) delete process.env.CHRONA_DATA;
+      else process.env.CHRONA_DATA = oldData;
+    }
+    const routed = async (caller: Caller) => (await module!.send({
+      trigger: { kind: "tool", id: "receipt-status", args: { key, id }, caller, firedAt: at.toISOString() },
+      now: at.toISOString(), params: {},
+    })).result?.result;
+    expect(await routed(owner)).toEqual({ id, status: "sent", sentAt: at.toISOString(), lastError: null });
+    expect(await routed(other)).toEqual(missing);
+  } finally { await module?.stop(); store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("[NOTIFY-002] generic settings offer eligible channels and preserve the saved values when input is invalid", async () => {
+  const dir = await mkdtemp("/tmp/notify-settings-contract-"), store = openStore(dir);
+  const directory = testDirectory("transport");
+  const notify = createNotify({ store, publicUrl: null, listModules: async () => directory.modules,
+    describeTools: async () => directory.tools, call: async () => { throw new Error("Unexpected dispatch"); },
+    status: async () => { throw new Error("Unexpected receipt lookup"); },
+  });
+  const user = { kind: "owner", via: null } as const;
+  const settings = (args: Record<string, unknown>) => notify.handle("settings", args, user, at);
+  const read = () => settings({ action: "read" });
+  const write = (values: unknown) => settings({ action: "write", values });
+  const route = (args: Record<string, unknown>) => notify.handle("routing", args, user, at);
+  const channel = (ready: boolean) => notify.handle("channel", {
+    channel: "transport", binding: "fixture", tool: "deliver", ready, approvalCapable: true, at: at.toISOString(),
+  }, owner, at);
+  try {
+    await notify.refresh();
+    channel(true);
+    const routing = (options: unknown[]) => ({ id: "routing", fields: [{ key: "primaryChannel", options }],
+      banners: [{ text: "未授予渠道审批权限" }] });
+    const web = { value: "in_app", label: "Web" };
+    const transport = { value: "transport", label: "transport" };
+    expect(read()).toMatchObject({ version: 1, values: { "daily-cap": 5, timezone: "Asia/Shanghai", primaryChannel: "in_app" },
+      sections: [{ id: "delivery", title: "通知偏好" }, routing([web])],
+    });
+    const current = route({}) as { channels: { receiveRevision: string }[] };
+    route({ receiveChannel: "transport", allowReceiving: true, receiveRevision: current.channels[0]?.receiveRevision });
+    expect(read()).toMatchObject({ sections: [{ id: "delivery" }, routing([web, transport])] });
+    const saved = write({ "daily-cap": 0, timezone: "UTC", "digest-at": "10:30", primaryChannel: "transport" });
+    expect(saved).toMatchObject({ values: { "daily-cap": 0, timezone: "UTC", "digest-at": "10:30", primaryChannel: "transport" } });
+    for (const values of [null, { "daily-cap": 51 }, { "digest-at": "25:00" }, { "daily-cap": 1, primaryChannel: "missing" }]) {
+      expect(write(values)).toMatchObject({ error: "invalid" });
+      expect(read()).toEqual(saved);
+    }
+    channel(false);
+    expect(read()).toMatchObject({ sections: [{ id: "delivery" }, routing([web])] });
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -91,6 +191,116 @@ test('a recovered channel access receipt authorizes approvals independently of o
     await notify.tick(later);
     expect(store.byId(ordinary.id)).toMatchObject({ status: 'sent', channel: 'in_app' });
     expect(deliveries).toEqual([expect.objectContaining({ approval: 'pending-approval', binding: 'bound-account' })]);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("[NOTIFY-015] ambiguous or missing approval references and a revoked channel never resolve a decision", async () => {
+  const data = await mkdtemp(join(tmpdir(), "notify-approval-decision-"));
+  const directory = testDirectory("transport");
+  const first = { id: "abc12300-0000-4000-8000-000000000001", title: "First approval" };
+  const second = { id: "abc12300-0000-4000-8000-000000000002", title: "Second approval" };
+  const approvals = [first, second];
+  const resolved: unknown[] = [];
+  let pauseAfterLookup = false;
+  const oldData = process.env.CHRONA_DATA;
+  process.env.CHRONA_DATA = data;
+  let module: Awaited<ReturnType<typeof startModule>> | undefined;
+  try {
+    try {
+      module = await startModule("index.ts", { stubs: {
+        "modules.list": () => ({ items: directory.modules, nextCursor: null }),
+        "modules.tools": () => ({ items: directory.tools, nextCursor: null }),
+        "activity.facts": () => ({ revision: "test", facts: [] }),
+        "activity.withdrawals": () => ({ withdrawn: [] }),
+        "approvals.list": args => {
+          expect(args).toMatchObject({ status: "open" });
+          if (pauseAfterLookup) directory.modules[0]!.status = "paused";
+          return { items: approvals, nextCursor: null };
+        },
+        "approvals.resolve": args => { resolved.push(args); return {}; },
+      } });
+    } finally {
+      if (oldData === undefined) delete process.env.CHRONA_DATA;
+      else process.env.CHRONA_DATA = oldData;
+    }
+    const now = new Date().toISOString();
+    const user = { kind: "owner", via: null };
+    const tool = async (id: string, args: Record<string, unknown>, caller: unknown = user) =>
+      (await module!.send({ trigger: { kind: "tool", id, firedAt: now, args, caller }, now, params: {} })).result?.result;
+    const channel = { channel: "transport", binding: "bound-account" };
+    expect(await tool("channel", { ...channel, tool: "deliver", ready: true, approvalCapable: true, at: now }, owner)).toEqual({ ready: true });
+    const { channels } = await tool("routing", {}) as { channels: { receiveRevision: string }[] };
+    await tool("routing", { receiveChannel: channel.channel, allowReceiving: true, receiveRevision: channels[0]!.receiveRevision });
+    const route = await tool("routing", { primary: channel.channel }) as { approvalRevision: string };
+    expect(await tool("routing", { allowApprovals: true, approvalRevision: route.approvalRevision })).toMatchObject({ approvalsAllowed: true });
+    const decide = (approval: string) => tool("approval-decision", { ...channel, approval, decision: "deny" }, owner);
+    expect(await decide("bad")).toEqual({ status: "missing" });
+    expect(await decide("def456")).toEqual({ status: "missing" });
+    expect(await decide("abc123")).toEqual({ status: "ambiguous" });
+    pauseAfterLookup = true;
+    expect(await decide(first.id)).toEqual({ status: "forbidden" });
+    expect(resolved).toEqual([]);
+    pauseAfterLookup = false;
+    directory.modules[0]!.status = "active";
+    expect(await decide(first.id)).toEqual({ status: "resolved", title: first.title });
+    expect(resolved).toEqual([{ approval: first.id, decision: "deny" }]);
+  } finally { await module?.stop(); await rm(data, { recursive: true, force: true }); }
+});
+
+test.each(['per-channel', 'global'])('preserves %s approval access across channel upgrades', async legacy => {
+  const dir = await mkdtemp('/tmp/notify-channel-upgrade-'), store = openStore(dir);
+  const directory = testDirectory('transport');
+  const module = directory.modules[0]!;
+  directory.modules.push({ id: 'notify-id', name: 'notify', status: 'active', activeHash: 'notify-hash' });
+  const requests: string[] = [];
+  const notify = createNotify({ store, publicUrl: null, listModules: async () => directory.modules, describeTools: async () => directory.tools,
+    requestChannelAccess: async key => {
+      requests.push(key);
+      return { callId: 'access', status: 'succeeded', output: { decision: 'approved' } };
+    },
+    call: async () => { throw new Error('Unexpected delivery'); },
+    status: async () => { throw new Error('Unexpected receipt lookup'); },
+  });
+  const channel = { channel: 'transport', binding: 'bound-account' };
+  const user = { kind: 'owner', via: null } as const;
+  const routing = () => notify.handle('routing', {}, user, at) as { approvalsAllowed: boolean; channels: { receiveRevision: string }[] };
+  const register = (caller: Caller, binding = channel.binding) =>
+    notify.handle('channel', { ...channel, binding, tool: 'deliver', ready: true, at: at.toISOString(), approvalCapable: true, requestAccess: true }, caller, at);
+  const access = (caller: Caller, binding = channel.binding) => notify.handle('approval-access', { ...channel, binding }, caller, at);
+  try {
+    await notify.refresh();
+    expect(register(owner)).toEqual({ ready: true });
+    const { receiveRevision } = routing().channels[0]!;
+    store.set('receiving:transport', JSON.stringify({ moduleId: owner.moduleId, binding: channel.binding, revision: 'receiving' }));
+    if (legacy === 'global') store.set('approval-channel', JSON.stringify([owner.moduleId, owner.hash, receiveRevision]));
+    else store.set('approval-channel:transport', JSON.stringify([owner.moduleId, owner.hash, channel.binding, 'receiving']));
+    expect(access(owner)).toEqual({ allowed: true });
+
+    const upgraded = { ...owner, hash: 'upgraded' };
+    module.activeHash = upgraded.hash;
+    await notify.refresh();
+    expect(access(owner)).toEqual({ allowed: false });
+    expect(register(upgraded)).toEqual({ ready: true });
+    await notify.tick(at);
+    expect(access(upgraded)).toEqual({ allowed: true });
+    expect(access(owner)).toEqual({ allowed: false });
+    expect(requests).toHaveLength(0);
+
+    const replacement = 'replacement-account';
+    expect(register(upgraded, replacement)).toEqual({ ready: true });
+    expect(access(upgraded, replacement)).toEqual({ allowed: false });
+    await notify.tick(at);
+    expect(requests).toHaveLength(1);
+    expect(access(upgraded, replacement)).toEqual({ allowed: true });
+
+    notify.handle('routing', { receiveChannel: channel.channel, allowReceiving: false, receiveRevision: routing().channels[0]!.receiveRevision }, user, at);
+    const next = { ...owner, hash: 'next' };
+    module.activeHash = next.hash;
+    await notify.refresh();
+    expect(register(next, replacement)).toEqual({ ready: true });
+    await notify.tick(at);
+    expect(access(next, replacement)).toEqual({ allowed: false });
+    expect(requests).toHaveLength(1);
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
 

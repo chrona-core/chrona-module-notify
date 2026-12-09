@@ -32,12 +32,12 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     const notify = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "notify" } });
     const material = await snapshotModuleMaterial(dirname(import.meta.dir), basename(import.meta.dir));
     const hash = await storeVersionMaterial(join(f.ports.dataDir, "platform"), material);
-    await f.ports.db.moduleVersion.create({ data: { moduleId: notify.id, hash, manifest: parsed, source: "user", status: "approved", intent: {}, report: {} } });
+    await f.ports.db.moduleVersion.create({ data: { moduleId: notify.id, hash, manifest: { ...parsed, uses: [...parsed.uses, "transport.deliver"] }, source: "user", status: "approved", intent: {}, report: {} } });
     await f.ports.db.module.update({ where: { id: notify.id }, data: { activeHash: hash } });
     const web = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "web" } });
     const adapter = parsed.tools.find(tool => tool.name === "ui-settings")!;
     const routing = parsed.tools.find(tool => tool.name === "routing")!;
-    const webManifest = moduleManifestSchema.parse({ name: "web", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["modules.list", "modules.describe", "modules.health", "modules.tools", "modules.admit", "modules.source", "modules.submit", "modules.receipt"], tools: [{ ...adapter, name: "notify-settings" }, { ...routing, name: "notify-routing" }], scopes: ["owner:tools", "approvals:resolve"] });
+    const webManifest = moduleManifestSchema.parse({ name: "web", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["notify.ui-settings", "notify.routing", "approvals.resolve"], admin: true, tools: [{ ...adapter, name: "notify-settings" }, { ...routing, name: "notify-routing" }] });
     const webHash = await installTestModuleVersion(f.ports, web, webManifest, "notify-settings-web",
       "import {chrona,on} from 'chrona'; on('tool', async t=>({result:await chrona.call({moduleId:chrona.dependencies.notify,tool:t.id==='notify-routing'?'routing':'ui-settings'},t.args)}));");
     expect((await callSync(f.ports, owner, "web.notify-routing", { primary: "in_app" })).output).toMatchObject({ primary: "in_app", approvalsAllowed: false });
@@ -124,7 +124,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     expect((await decide('latest-account')).output).toEqual({ status: 'forbidden' });
     expect((await decide('replacement-account')).output).toEqual({ status: 'forbidden' });
     const chat = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: 'chat', status: 'active' } });
-    const chatManifest = moduleManifestSchema.parse({ name: 'chat', entry: 'index.ts', tests: ['test.ts'], effects: [], keepAlive: true, uses: ['notify.routing'], scopes: ['owner:tools'] });
+    const chatManifest = moduleManifestSchema.parse({ name: 'chat', entry: 'index.ts', tests: ['test.ts'], effects: [], keepAlive: true, uses: ['notify.routing'] });
     const chatHash = await installTestModuleVersion(f.ports, chat, chatManifest, 'notify-retry-chat');
     const principal = { workspaceId: f.workspaceId, ownerId: 'owner', caller: { kind: 'module' as const, moduleId: chat.id, hash: chatHash } };
     const { contextId } = await admitContextPrimitive(f.ports, principal, 'context', { requestKey: 'notify-retry-chat' }) as { contextId: string };
@@ -144,7 +144,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     await waitFor(openRequests, requests => requests.length === 0);
     expect(await f.ports.db.approval.findUnique({ where: { id: beforeUpgrade!.id } })).toMatchObject({ status: 'withdrawn' });
     const ownerTools = ["ui-settings", "settings", "status", "routing"];
-    await f.ports.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: web.id, hash: webHash } }, data: { manifest: { ...webManifest, scopes: [], uses: ownerTools.map(tool => `notify.${tool}`) } } });
+    await f.ports.db.moduleVersion.update({ where: { moduleId_hash: { moduleId: web.id, hash: webHash } }, data: { manifest: { ...webManifest, uses: ["approvals.resolve"] } } });
     for (const tool of ownerTools) await expect(callSync(f.ports, origin, `notify.${tool}`, {})).rejects.toMatchObject({ code: "forbidden" });
     expect(await f.ports.db.moduleCall.count({ where: { method: "model" } })).toBe(0);
   } finally { await f.close(); }

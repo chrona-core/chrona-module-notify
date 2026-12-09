@@ -108,7 +108,7 @@ class NotifyRuntime {
       })
       .filter(channel => channel.module && channel.moduleId && channel.tool);
   }
-  private receiving(channel: RegisteredChannel): string | undefined {
+  private receiving(channel: Pick<RegisteredChannel, 'name' | 'moduleId' | 'binding'>): string | undefined {
     const stored = this.store.get(`receiving:${channel.name}`);
     if (!stored) return;
     const grant = JSON.parse(stored) as { moduleId: string; binding?: string; revision: string } | null;
@@ -181,7 +181,7 @@ class NotifyRuntime {
       if (!channel || !receiving || args.allowApprovals && channel.requestAccess) return { error: 'invalid', message: 'Select a current channel that accepts manual approval settings' };
       this.store.db.transaction(() => {
         if (this.store.get('approval-channel') === JSON.stringify([channel.moduleId, channel.hash, channel.revision])) this.store.set('approval-channel', 'null');
-        this.store.set(`approval-channel:${channel.name}`, args.allowApprovals ? JSON.stringify([channel.moduleId, channel.hash, channel.binding, receiving]) : 'null');
+        this.store.set(`approval-channel:${channel.name}`, args.allowApprovals ? JSON.stringify([channel.moduleId, channel.binding, receiving]) : 'null');
         if (!args.allowApprovals && channel.requestAccess) this.store.set(this.channelAccessKey(channel), 'done');
       })();
     }
@@ -196,8 +196,12 @@ class NotifyRuntime {
     if (!current?.approvalCapable || !current.binding || current.binding !== channel.binding || current.hash !== channel.hash ||
       current.moduleId !== channel.moduleId || !this.usable(current) || !this.directory.modules.some(module => module.id === current.moduleId && module.activeHash === current.hash)) return false;
     const receiving = this.receiving(current);
-    return Boolean(receiving && (this.store.get(`approval-channel:${current.name}`) === JSON.stringify([current.moduleId, current.hash, current.binding, receiving]) ||
-      this.store.get('approval-channel') === JSON.stringify([current.moduleId, current.hash, current.revision])));
+    if (!receiving) return false;
+    const grant: unknown = JSON.parse(this.store.get(`approval-channel:${current.name}`) ?? 'null');
+    // Older per-channel grants included the issuing version between the module ID and binding.
+    return (Array.isArray(grant) && grant[0] === current.moduleId &&
+      (grant.length === 3 || grant.length === 4) && grant.at(-2) === current.binding && grant.at(-1) === receiving) ||
+      this.store.get('approval-channel') === JSON.stringify([current.moduleId, current.hash, current.revision]);
   }
   private approvalAccess(args: Args, caller: Caller) {
     const channel = this.channels().find(entry => entry.name === args.channel);
@@ -213,6 +217,14 @@ class NotifyRuntime {
       .filter(row => localDayKey(new Date(row.sent_at ?? row.created_at), settings.timezone) === day).length;
   }
   private sendKey(args: Args, caller: Caller) { return caller.kind === "module" ? `module:${caller.moduleId}:${String(args.key)}` : String(args.key); }
+  receiptStatus(args: Args, caller: Caller) {
+    const row = caller.kind === "module" ? this.store.byKey(this.sendKey(args, caller)) : null;
+    if (!row || caller.kind !== "module" || row.module_id !== caller.moduleId || (args.id !== undefined && args.id !== row.id)) {
+      return { id: null, status: "missing", sentAt: null, lastError: null };
+    }
+    const { id, status, sentAt, lastError } = this.view(row);
+    return { id, status, sentAt, lastError };
+  }
   private sender(caller: Caller, args: Args) {
     const trusted = caller.kind === "kernel";
     return { trusted, moduleId: caller.kind === "module" ? caller.moduleId : trusted ? text(args.module) : null,
@@ -500,12 +512,29 @@ class NotifyRuntime {
       && previous.followUpCapable === (args.followUpCapable === true || undefined)
       && (args.approvalCapable !== true && args.followUpCapable !== true || previous.hash === caller.hash && previous.binding === args.binding);
     const revision = unchanged ? previous.revision! : randomUUID();
-    this.store.set(`channel:${name}`, JSON.stringify({ module: caller.module, moduleId: caller.moduleId, tool, ready: args.ready === true, at, revision, ...(args.approvalCapable === true || args.followUpCapable === true ? { hash: caller.hash, binding: typeof args.binding === 'string' ? args.binding : undefined } : {}),
-      ...(args.approvalCapable === true ? { approvalCapable: true, requestAccess: args.requestAccess === true } : {}), ...(args.followUpCapable === true ? { followUpCapable: true } : {}) } satisfies Channel));
+    this.store.db.transaction(() => {
+      if (previous?.moduleId && previous.hash && previous.binding) {
+        const prior = { name, moduleId: previous.moduleId, binding: previous.binding };
+        const receiving = this.receiving(prior);
+        if (receiving && this.store.get('approval-channel') === JSON.stringify([prior.moduleId, previous.hash, previous.revision])) {
+          this.store.set(`approval-channel:${name}`, JSON.stringify([prior.moduleId, prior.binding, receiving]));
+          this.store.set('approval-channel', 'null');
+        }
+        const key = this.channelAccessKey(prior);
+        const legacyKey = this.channelAccessKey(prior, previous.hash);
+        if (!this.store.get(key) && this.store.get(legacyKey) === 'done') this.store.set(key, 'done');
+      }
+      this.store.set(`channel:${name}`, JSON.stringify({ module: caller.module, moduleId: caller.moduleId, tool, ready: args.ready === true, at, revision, ...(args.approvalCapable === true || args.followUpCapable === true ? { hash: caller.hash, binding: typeof args.binding === 'string' ? args.binding : undefined } : {}),
+        ...(args.approvalCapable === true ? { approvalCapable: true, requestAccess: args.requestAccess === true } : {}), ...(args.followUpCapable === true ? { followUpCapable: true } : {}) } satisfies Channel));
+    })();
     return { ready: args.ready === true };
   }
-  private channelAccessKey(channel: RegisteredChannel) {
-    return `channel-access:${createHash('sha256').update(JSON.stringify([channel.name, channel.moduleId, channel.hash, channel.binding])).digest('hex')}`;
+  private channelAccessKey(channel: Pick<RegisteredChannel, 'name' | 'moduleId' | 'binding'>, legacyHash?: string) {
+    const identity = [channel.name, channel.moduleId, ...(legacyHash ? [legacyHash] : []), channel.binding];
+    return `channel-access:${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`;
+  }
+  private channelAccessDone(channel: RegisteredChannel, key: string) {
+    return (this.store.get(key) ?? this.store.get(this.channelAccessKey(channel, channel.hash))) === 'done';
   }
   private async channelAccessReceipt(pending: PendingChannelAccess) {
     if (pending.callId) return this.statusPort(pending.callId);
@@ -551,7 +580,7 @@ class NotifyRuntime {
           }
         }
         if (!channel || !key || !channel.requestAccess || !channel.approvalCapable || !channel.binding || !this.usable(channel) ||
-          this.approvalAllowed(channel) || this.store.get(key) === 'done') continue;
+          this.approvalAllowed(channel) || this.channelAccessDone(channel, key)) continue;
         if (!pending) {
           pending = { key, version, requestKey: `${key}:${randomUUID()}` };
           // Save the request identity before enqueue so a lost reply reuses it.
@@ -574,7 +603,7 @@ class NotifyRuntime {
             this.directory.modules.some(module => module.id === current.moduleId && module.activeHash === current.hash)) {
             const receiving = this.receiving(current) ?? randomUUID();
             this.store.set(`receiving:${name}`, JSON.stringify({ moduleId: current.moduleId, binding: current.binding, revision: receiving }));
-            this.store.set(`approval-channel:${name}`, JSON.stringify([current.moduleId, current.hash, current.binding, receiving]));
+            this.store.set(`approval-channel:${name}`, JSON.stringify([current.moduleId, current.binding, receiving]));
           }
           this.store.set(key, 'done');
           this.store.set(slot, 'null');
@@ -664,5 +693,5 @@ class NotifyRuntime {
 export function createNotify(ports: Ports) {
   const runtime = new NotifyRuntime(ports);
   return { handle: runtime.handle.bind(runtime), result: runtime.result.bind(runtime), tick: runtime.tick.bind(runtime),
-    refresh: runtime.refresh.bind(runtime), followUpAccess: runtime.followUpAccess.bind(runtime), followUpStatus: runtime.followUpStatus.bind(runtime) };
+    refresh: runtime.refresh.bind(runtime), receiptStatus: runtime.receiptStatus.bind(runtime), followUpAccess: runtime.followUpAccess.bind(runtime), followUpStatus: runtime.followUpStatus.bind(runtime) };
 }
