@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "title": "Notifications",
+  "titleZh": "通知",
+  "description": "统一管理通知、免打扰时段和投递渠道。",
+  "descriptionEn": "Manage notifications, quiet hours, and delivery channels.",
+  "category": "Productivity",
+  "categoryZh": "效率工具",
+  "icon": "bell"
+}

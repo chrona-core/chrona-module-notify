@@ -26,9 +26,14 @@ async function fixture() {
   const version = await db.moduleVersion.create({ data: { moduleId: web.id, hash: "2a501daa00", manifest: {}, source: "provider", intent: {}, report: {}, status: "pending_review" } });
   const approval = await db.approval.create({ data: { workspaceId: w, moduleId: web.id, action: "activate_module", title: "启用模块 web", detail: "", preview: "", payload: {} } });
   let at = Date.parse("2026-10-27T04:00:00Z");
-  const add = (kind: string, subjectId: string | null, details: object, actorKey = "chrona") => db.audit.create({ data: { workspaceId: w, kind, subjectId, actorKey, details, createdAt: new Date(at += 1000) } });
+  const auditRow = (kind: string, subjectId: string | null, details: object) => ({
+    workspaceId: w, kind, subjectId, actorKey: "chrona", details, createdAt: new Date(at += 1000),
+  });
+  const add = (...args: Parameters<typeof auditRow>) => db.audit.create({ data: auditRow(...args) });
+  const addRepeated = (count: number, ...args: Parameters<typeof auditRow>) =>
+    db.audit.createMany({ data: Array.from({ length: count }, () => auditRow(...args)) });
   const ports: StewardPorts = { db, dataDir: "/nonexistent", now: () => new Date(at), publicUrl: null };
-  return { db, w, web, version, approval, add, ports };
+  return { db, w, web, version, approval, add, addRepeated, ports };
 }
 
 test.each([
@@ -96,7 +101,7 @@ test("activity aggregates nonconsecutive incident snapshots before limiting, pre
 test("activity aggregates incidents across scanned pages", async () => {
   const f = await fixture();
   await f.add("module_runtime_incident", f.web.id, { id: "a", status: "retrying", failures: 1 });
-  for (let i = 0; i < 201; i++) await f.add("grant_created", null, { reason: "green module update" });
+  await f.addRepeated(201, "grant_created", null, { reason: "green module update" });
   const newest = await f.add("module_runtime_incident", f.web.id, { id: "a", status: "recovered" });
   const view = await listActivity(f.ports, f.w, {});
   expect(view.items).toHaveLength(1);
@@ -107,7 +112,7 @@ test("activity finds a quiet app beyond 300 rows of another app's activity", asy
   const f = await fixture();
   const other = await f.db.module.create({ data: { workspaceId: f.w, name: "busy" } });
   const quiet = await f.add("module_activate", f.web.id, { hash: "quiet123" });
-  for (let i = 0; i < 301; i++) await f.add("module_activate", other.id, { hash: "busy1234" });
+  await f.addRepeated(301, "module_activate", other.id, { hash: "busy1234" });
   const view = await listActivity(f.ports, f.w, { module: "web", limit: 30 });
   expect(view.items).toMatchObject([{ id: quiet.id, module: "web", text: "web 已切换到版本 quiet123" }]);
   expect(view.items).toHaveLength(1);

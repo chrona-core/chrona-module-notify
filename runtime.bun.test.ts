@@ -209,7 +209,8 @@ test("[NOTIFY-015] ambiguous or missing approval references and a revoked channe
     try {
       module = await startModule("index.ts", { stubs: {
         "modules.list": () => ({ items: directory.modules, nextCursor: null }),
-        "modules.tools": () => ({ items: directory.tools, nextCursor: null }),
+        "module-callback.describe": () => ({ moduleId: owner.moduleId, hash: owner.hash, tool: "deliver",
+          input: directory.tools[0]!.inputSchema, output: directory.tools[0]!.outputSchema, readOnly: false }),
         "activity.facts": () => ({ revision: "test", facts: [] }),
         "activity.withdrawals": () => ({ withdrawn: [] }),
         "approvals.list": args => {
@@ -228,7 +229,7 @@ test("[NOTIFY-015] ambiguous or missing approval references and a revoked channe
     const tool = async (id: string, args: Record<string, unknown>, caller: unknown = user) =>
       (await module!.send({ trigger: { kind: "tool", id, firedAt: now, args, caller }, now, params: {} })).result?.result;
     const channel = { channel: "transport", binding: "bound-account" };
-    expect(await tool("channel", { ...channel, tool: "deliver", ready: true, approvalCapable: true, at: now }, owner)).toEqual({ ready: true });
+    expect(await tool("channel", { ...channel, tool: "deliver", callbackId: "mounted-delivery", ready: true, approvalCapable: true, at: now }, owner)).toEqual({ ready: true });
     const { channels } = await tool("routing", {}) as { channels: { receiveRevision: string }[] };
     await tool("routing", { receiveChannel: channel.channel, allowReceiving: true, receiveRevision: channels[0]!.receiveRevision });
     const route = await tool("routing", { primary: channel.channel }) as { approvalRevision: string };

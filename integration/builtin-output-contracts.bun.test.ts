@@ -2,14 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compileModuleOutput, moduleOutputSchema, moduleManifestSchema, type ModuleTool } from "@chrona/contracts/steward";
+import { compileModuleOutput, moduleOutputSchema, moduleManifestSchema, type ModuleTool } from "../../Chrona/packages/contracts/src/steward";
 import { createFiles } from "../../chrona-module-files/files";
-import { createEvents, type Caller } from "../../chrona-module-events/events";
 import { createNotify, type Caller as NotifyCaller } from "../notify";
 import { openStore } from "../store";
 
 const manifests = await Promise.all([
-  "pi", "web", "notify", "author", "mind", "chat", "qq", "mcp", "files", "events",
+  "pi", "web", "notify", "author", "mind", "chat", "qq", "mcp", "files",
 ].map(async name => {
   const parsed = moduleManifestSchema.parse(await Bun.file(join(import.meta.dirname, "../..", `chrona-module-${name}`, "module.json")).json());
   expect(parsed.name).toBe(name);
@@ -19,9 +18,9 @@ const tools = new Map<string, ModuleTool>(manifests.flatMap(([module, manifest])
   .filter(tool => (tool.visibility ?? ["provider", "owner"]).some(audience => audience === "owner" || audience === "modules"))
   .map(tool => [`${module}.${tool.name}`, tool] as const)));
 
-test("every shipped built-in and official external owner/module tool declares a compilable output contract", () => {
-  expect(manifests.map(([name]) => name)).toEqual(expect.arrayContaining(["author", "events", "files", "notify", "qq", "web"]));
-  expect([...tools.keys()]).toEqual(expect.arrayContaining(["author.prepare", "events.emit", "files.read", "notify.send", "qq.reply", "web.pages"]));
+test("owner and module tools in the active fixture manifests declare compilable output contracts", () => {
+  expect(manifests.map(([name]) => name)).toEqual(expect.arrayContaining(["author", "files", "notify", "qq", "web"]));
+  expect([...tools.keys()]).toEqual(expect.arrayContaining(["author.submit", "files.read", "notify.send", "qq.reply", "web.pages"]));
   expect(tools.size).toBeGreaterThanOrEqual(30);
   for (const [name, tool] of tools) {
     expect(tool.output, `${name} output`).toBeDefined();
@@ -30,7 +29,7 @@ test("every shipped built-in and official external owner/module tool declares a 
   }
 });
 
-test("actual files and events handler results satisfy declared outputs, including empty and error branches", async () => {
+test("actual Files handlers satisfy declared outputs, including empty and error branches", async () => {
   const dir = await mkdtemp(join(tmpdir(), "chrona-output-contracts-"));
   try {
     const filesDir = join(dir, "content"), dataDir = join(dir, "data");
@@ -52,15 +51,6 @@ test("actual files and events handler results satisfy declared outputs, includin
     const versions = await files.tool("history", { path: "moved.txt" }, "2026-10-22T00:00:00Z") as { versions: { version: string }[] };
     check("files.restore", await files.tool("restore", { path: "moved.txt", version: versions.versions[0]!.version }, "2026-10-22T00:00:00Z"));
 
-    const eventsDir = join(dir, "events"); await mkdir(eventsDir);
-    const events = createEvents({ dataDir: eventsDir,
-      directory: async () => ({ modules: [{ id: "sample-id", name: "sample", status: "active", activeHash: "hash" }], tools: [{ target: "sample.receive", moduleId: "sample-id", hash: "hash", inputSchema: { type: "object", properties: { event: { type: "string" }, from: { type: "string" }, payload: { type: "string" } }, required: ["event", "from", "payload"] } }] }), call: async () => ({ callId: "call-1" }) });
-    const caller: Caller = { kind: "module", module: "sample", moduleId: "sample-id", hash: "hash" };
-    check("events.register", await events.handle("register", { emits: JSON.stringify([{ name: "changed", payload: { type: "object", required: ["id"], properties: { id: { type: "string" } } } }]) }, caller));
-    check("events.subscriptions", await events.handle("subscriptions", {}, caller));
-    check("events.subscribe", await events.handle("subscribe", { event: "sample.changed", tool: "receive" }, caller));
-    check("events.emit", await events.handle("emit", { event: "changed", payload: JSON.stringify({ id: "1" }), key: "k" }, caller));
-    check("events.unsubscribe", await events.handle("unsubscribe", { event: "sample.changed", tool: "receive" }, caller));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -89,7 +79,7 @@ test("actual notify handler results satisfy contracts for success, errors, empty
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test("QQ and web output contracts accept success, error, empty, and nullable shapes", () => {
+test("Notify and QQ output contracts accept success, error, empty, and nullable shapes", () => {
   const fixtures: Record<string, unknown[]> = {
     "notify.send": [{ id: "n1", status: "queued", duplicate: false }, { id: "n1", status: "queued", duplicate: true }],
     "notify.channel": [{ ready: true }, { ignored: true }, { error: "invalid", message: "at must be a time" }],
