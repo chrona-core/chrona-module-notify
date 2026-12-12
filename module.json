@@ -10,9 +10,9 @@
     "activity.*",
     "mind.follow-up-authorized",
     "modules.list",
-    "modules.tools",
-    "qq.deliver",
-    "qq.follow-up-status"
+    "module-callback.describe",
+    "module-callback.enqueue",
+    "module-callback.invoke"
   ],
   "tools": [
     {
@@ -496,7 +496,7 @@
       "name": "channel",
       "agentCallable": false,
       "agentTool": false,
-      "description": "Register the caller's local delivery tool and readiness. The delivery tool must match Notify's uses. Channel names belong to the registering module.",
+      "description": "Register the caller's mounted delivery and optional status callbacks. Channel names belong to the registering module.",
       "visibility": [
         "modules"
       ],
@@ -561,6 +561,8 @@
             "type": "string",
             "description": "Local tool name, without a module prefix"
           },
+          "callbackId": { "type": "string" },
+          "statusCallbackId": { "type": "string" },
           "ready": {
             "type": "boolean"
           },

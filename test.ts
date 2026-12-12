@@ -5,7 +5,8 @@ import { startModule, paths } from "chrona/testing";
 import { testDirectory } from "./test-directory";
 import { verifyStoredData } from "./test-storage";
 
-type Call = { id: string; method: string; params: { target?: string; mode?: string; key?: string; args?: Record<string, unknown>; expectedTarget?: { moduleId: string; hash?: string } } };
+type Call = { id: string; method: string; params: { target?: string } };
+type Delivery = { callId: string; key: string; args: Record<string, unknown> };
 // Continuity checks must exercise the supplied store before using isolated business fixtures.
 verifyStoredData(paths.data);
 const fixture = await mkdtemp(join(paths.data, "author-"));
@@ -43,14 +44,28 @@ function activityRecords(args: Record<string, unknown>) {
   assert.deepEqual(args, { limit: 100, ...(args.cursor ? { cursor: "opaque-next-records-page" } : {}) });
   return args.cursor ? { items: records.slice(100), nextCursor: null } : { items: records.slice(0, 100), nextCursor: "opaque-next-records-page" };
 }
-const deliveries = () => (module.calls as Call[]).filter(call => call.method === "call" && targetName(call.params.target) === "qq.deliver");
+const deliveries: Delivery[] = [];
 const directoryCalls = (target?: string) => (module.calls as Call[]).filter(call => call.method === "call"
   && (target ? targetName(call.params.target) === target : ["modules.list", "modules.tools"].includes(targetName(call.params.target)))).length;
 async function until(condition: () => boolean) { for (let i = 0; i < 200 && !condition(); i++) await new Promise(resolve => setTimeout(resolve, 10)); assert.ok(condition()); }
 try {
-  module = await startModule("index.ts", { stubs: { "modules.list": listModules, "modules.tools": () => directoryPage(directory.tools), "activity.records": activityRecords, "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }),
+  module = await startModule("index.ts", { stubs: { "modules.list": listModules, "activity.records": activityRecords, "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }),
     "mind.follow-up-authorized": () => ({ allowed: true }),
-    "qq.follow-up-status": args => {
+    "module-callback.describe": ({ callbackId }) => {
+      const delivery = directory.tools[0]!;
+      const binding = { moduleId: directory.modules[0]!.id, hash: directory.modules[0]!.activeHash };
+      if (callbackId === "delivery") return { ...binding, tool: "deliver", input: delivery.inputSchema, output: delivery.outputSchema, readOnly: false };
+      if (callbackId === "status") return { ...binding, tool: "follow-up-status", readOnly: true };
+      throw Error("Callback unavailable");
+    },
+    "module-callback.enqueue": ({ callbackId, key, args }) => {
+      assert.equal(callbackId, "delivery");
+      const callId = `call-${deliveries.length + 1}`;
+      deliveries.push({ callId, key: String(key), args: args as Delivery["args"] });
+      return { callId, status: "queued" };
+    },
+    "module-callback.invoke": ({ callbackId, args }) => {
+      assert.equal(callbackId, "status");
       proofReads.push(args);
       if (proofUnavailable) throw Error("Original route offline");
       return proof;
@@ -92,12 +107,12 @@ try {
   for (let i = 0; i < 200 && list[0]?.status !== "sent"; i++) { list = (await tool("list", { limit: 10 })).result.result.items; await new Promise(resolve => setTimeout(resolve, 10)); }
   assert.deepEqual(list.map(item => [item.status, item.channel]), [["sent", "in_app"]]);
 
-  // Successful status calls still force a complete directory refresh.
+  // Status refreshes owner identities without scanning delivery tool contracts.
   for (let i = 0; i < 2; i++) {
     const beforeList = directoryCalls("modules.list"), beforeDescribe = directoryCalls("modules.tools");
     await tool("status", {});
     assert.equal(directoryCalls("modules.list"), beforeList + 1);
-    assert.equal(directoryCalls("modules.tools"), beforeDescribe + 1);
+    assert.equal(directoryCalls("modules.tools"), beforeDescribe);
   }
   // Each send schedules a tick; a settled notification proves that pass completed its refresh.
   async function cacheTick(key: string) {
@@ -121,32 +136,31 @@ try {
   directory.modules[0]!.activeHash = "updated-version";
   await cacheTick("cache-version");
   assert.equal(directoryCalls("modules.list"), beforeVersionList + 1);
-  assert.equal(directoryCalls("modules.tools"), beforeVersionDescribe + 1);
+  assert.equal(directoryCalls("modules.tools"), beforeVersionDescribe);
   directory.modules[0]!.activeHash = originalHash;
 
-  // Once qq reports ready, a send goes out as an async qq.deliver call, and its result settles the receipt.
+  // Once qq reports ready, a send queues its mounted delivery callback, and its result settles the receipt.
   const qq = { kind: "module", module: "qq", moduleId: "qq-id", hash: "h" };
   assert.equal((await tool("channel", { channel: "other", tool: "missing", ready: true, at: now() }, qq)).result.result.error, "forbidden");
-  assert.deepEqual((await tool("channel", { channel: "chrona_qqbot", tool: "deliver", ready: true, at: now() }, qq)).result.result, { ready: true });
+  assert.deepEqual((await tool("channel", { channel: "chrona_qqbot", tool: "deliver", callbackId: "delivery", ready: true, at: now() }, qq)).result.result, { ready: true });
   const owner = { kind: 'owner', via: null };
   const { channels } = (await tool('routing', {}, owner)).result.result;
   await tool('routing', { receiveChannel: 'chrona_qqbot', allowReceiving: true, receiveRevision: channels[0].receiveRevision }, owner);
   assert.equal((await tool('routing', { primary: 'chrona_qqbot' }, { kind: 'owner', via: null })).result.result.primary, 'chrona_qqbot');
   await tool("send", { key: "k2", level: "now", title: "Ping", body: "Body", responds: true });
-  await until(() => deliveries().length === 1);
-  const call = deliveries()[0]!;
-  assert.equal(call.params.mode, "async");
-  assert.equal(call.params.args!.title, "Ping");
-  await module.send({ trigger: { kind: "call_result", id: "call", firedAt: now(), callId: call.id, target: "qq.deliver", key: call.params.key, status: "succeeded", output: { outcome: "accepted", receiptRef: "chrona_qq:1" } }, now: now(), params: {} });
+  await until(() => deliveries.length === 1);
+  const call = deliveries[0]!;
+  assert.equal(call.args.title, "Ping");
+  await module.send({ trigger: { kind: "call_result", id: "call", firedAt: now(), callId: call.callId, target: "qq.deliver", key: call.key, status: "succeeded", output: { outcome: "accepted", receiptRef: "chrona_qq:1" } }, now: now(), params: {} });
   list = (await tool("list", {})).result.result.items;
   assert.equal(list.find(item => item.title === "Ping")!.status, "sent");
   assert.equal(list.find(item => item.title === "Ping")!.channel, "chrona_qqbot");
 
   // An unknown outcome is never resent.
   await tool("send", { key: "k3", level: "now", title: "Maybe", body: "Body", responds: true });
-  await until(() => deliveries().length === 2);
-  const second = deliveries()[1]!;
-  await module.send({ trigger: { kind: "call_result", id: "call", firedAt: now(), callId: second.id, target: "qq.deliver", key: second.params.key, status: "unknown", error: "lost" }, now: now(), params: {} });
+  await until(() => deliveries.length === 2);
+  const second = deliveries[1]!;
+  await module.send({ trigger: { kind: "call_result", id: "call", firedAt: now(), callId: second.callId, target: "qq.deliver", key: second.key, status: "unknown", error: "lost" }, now: now(), params: {} });
   list = (await tool("list", {})).result.result.items;
   assert.equal(list.find(item => item.title === "Maybe")!.status, "uncertain");
 
@@ -163,8 +177,7 @@ try {
   assert.deepEqual((await tool("counts", {}, { kind: "owner" })).result.result, { queued: status.queued, failed: status.failed });
 
   directory.modules.push({ id: mind.moduleId, name: mind.module, activeHash: mind.hash, status: 'active' });
-  directory.tools.push({ target: 'qq.follow-up-status', moduleId: qq.moduleId, inputSchema: {} });
-  const original = { channel: 'chrona_qqbot', tool: 'deliver', ready: true, followUpCapable: true, at: now(), binding: 'original-account' };
+  const original = { channel: 'chrona_qqbot', tool: 'deliver', callbackId: 'delivery', statusCallbackId: 'status', ready: true, followUpCapable: true, at: now(), binding: 'original-account' };
   assert.deepEqual((await tool('channel', original, qq)).result.result, { ready: true });
   const route = (await tool('routing', {}, owner)).result.result.channels.find((channel: { name: string }) => channel.name === original.channel);
   await tool('routing', { receiveChannel: original.channel, allowReceiving: true, receiveRevision: route.receiveRevision }, owner);
@@ -174,17 +187,15 @@ try {
   const follow = async (key: string, caller: unknown = mind) => (await tool('follow-up-status', { key }, caller)).result.result;
   for (const status of ['sent', 'uncertain'] as const) {
     const key = `follow-up-${status}`;
-    const count = deliveries().length;
+    const count = deliveries.length;
     assert.equal((await tool('send', { key, level: 'now', title: key, body: 'Only the original QQ owner', session: 'original-session',
       followUpSource: qq.moduleId, followUpHours: 24 }, mind)).result.result.status, 'queued');
-    await until(() => deliveries().length === count + 1);
-    const delivery = deliveries().at(-1)!;
+    await until(() => deliveries.length === count + 1);
+    const delivery = deliveries.at(-1)!;
     const evidence = status === 'sent' ? { status: 'succeeded', output: { outcome: 'accepted', receiptRef: proof.receipt } } : { status: 'unknown', error: 'Lost receipt' };
-    await module.send({ trigger: { kind: 'call_result', id: 'call', firedAt: now(), callId: delivery.id, target: 'qq.deliver', key: delivery.params.key, ...evidence }, now: now(), params: {} });
+    await module.send({ trigger: { kind: 'call_result', id: 'call', firedAt: now(), callId: delivery.callId, target: 'qq.deliver', key: delivery.key, ...evidence }, now: now(), params: {} });
     assert.deepEqual(await follow(key), { ...proof, status });
     assert.deepEqual(proofReads.at(-1), { key: `module:${mind.moduleId}:${key}` });
-    const readsOnWire = (module.calls as Call[]).filter(call => targetName(call.params.target) === 'qq.follow-up-status');
-    assert.deepEqual(readsOnWire.at(-1)?.params.expectedTarget, { moduleId: qq.moduleId, hash: qq.hash });
     const reads = proofReads.length;
     assert.deepEqual(await follow(key, { ...mind, moduleId: 'unrelated-mind' }), { ...empty, status: 'missing' });
     assert.equal(proofReads.length, reads);

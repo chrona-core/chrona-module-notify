@@ -2,11 +2,13 @@ import { applicationCall, chrona, ModelError, on, readItems } from "chrona";
 import { openStore } from "./store";
 import { createNotify, type Caller, type CallResult } from "./notify";
 import { activityView } from "./activity";
+import { callbackReady } from "./registry";
 import { tickNotify } from "./facts";
 
 const store = openStore(chrona.paths.data);
 const notify = createNotify({ store, publicUrl: process.env.CHRONA_PUBLIC_URL ?? null,
-  call: (target, args, options) => applicationCall(target, args, options), status: callId => chrona.callStatus(callId),
+  mounted: true,
+  call: (_target, args, { callbackId, key }) => applicationCall("module-callback.enqueue", { callbackId, args, key }), status: callId => chrona.callStatus(callId),
   requestChannelAccess: (key, channel) => chrona.call('approvals.request', {
     title: `允许 ${channel.module} 接收通知并处理审批`,
     detail: `允许当前绑定（${channel.binding?.slice(0, 12)}）接收 Chrona 通知，并从该账号逐项批准或拒绝 Chrona 审批。`,
@@ -21,7 +23,7 @@ const notify = createNotify({ store, publicUrl: process.env.CHRONA_PUBLIC_URL ??
     return result?.allowed === true;
   },
   listModules: () => readItems(applicationCall, "modules.list", {}),
-  describeTools: () => readItems(applicationCall, "modules.tools", { detail: true }) });
+  describeTools: async () => [] });
 
 
 // Deliveries run beside events; one pass at a time.
@@ -53,13 +55,32 @@ on("tool", async (event: { id: string; args: Record<string, unknown>; caller?: C
     }
   }
   const now = new Date(event.now);
+  if (event.id === 'channel' && caller.kind === 'module') {
+    try {
+      type Mount = { moduleId: string; hash: string; tool: string; input: Record<string, unknown>; output: unknown; readOnly: boolean };
+      const describe = (callbackId: unknown) => applicationCall<Mount>('module-callback.describe', { callbackId });
+      const delivery = await describe(event.args.callbackId);
+      const metadata = { id: caller.moduleId, name: caller.module, activeHash: caller.hash, status: 'active' };
+      const own = (mount: Mount) => mount.moduleId === caller.moduleId && mount.hash === caller.hash;
+      if (!own(delivery) || delivery.tool !== event.args.tool || !callbackReady({ modules: [metadata], tools: [{
+        target: `${caller.module}.${delivery.tool}`, moduleId: delivery.moduleId, inputSchema: delivery.input, outputSchema: delivery.output,
+      }] }, caller.moduleId, caller.module, delivery.tool)) throw new ModelError('forbidden', 'Expected the registering application’s mounted delivery callback');
+      if (event.args.statusCallbackId !== undefined) {
+        const status = await describe(event.args.statusCallbackId);
+        if (!own(status) || !status.readOnly || status.tool === delivery.tool) throw new ModelError('forbidden', 'Expected the registering application’s mounted status callback');
+      } else if (event.args.followUpCapable === true) throw new ModelError('invalid', 'Follow-up requires a mounted status callback');
+    } catch (error) {
+      console.error(JSON.stringify({ component: 'notify', event: 'registration_callback_invalid', moduleId: caller.moduleId, error: String(error) }));
+      return { result: { error: 'forbidden', message: 'Registration requires callbacks mounted by the registering channel' } };
+    }
+  }
   if (event.id === 'follow-up-access') return { result: notify.followUpAccess(event.args, caller) };
   if (event.id === 'follow-up-status') {
     const { status, key, route } = notify.followUpStatus(event.args, caller);
     const empty = { receipt: null, acceptedAt: null, reply: null, coveredThrough: null };
     if (!route || !key || !['sent', 'uncertain'].includes(status)) return { result: { ...empty, status } };
     try {
-      const proof = await applicationCall<typeof empty>({ moduleId: route.moduleId, tool: 'follow-up-status' }, { key }, { expectedTarget: { moduleId: route.moduleId, hash: route.hash } });
+      const proof = await applicationCall<typeof empty>('module-callback.invoke', { callbackId: route.statusCallbackId, args: { key } });
       const current = notify.followUpStatus(event.args, caller);
       return { result: { ...(current.route ? proof : empty), status: current.status } };
     } catch (error) {
@@ -71,6 +92,7 @@ on("tool", async (event: { id: string; args: Record<string, unknown>; caller?: C
     const access = notify.handle('approval-access', event.args, caller, now) as { allowed: boolean };
     if (!access.allowed) return { result: { status: 'forbidden' } };
     const { approval, decision } = event.args;
+    if (decision !== 'approve' && decision !== 'deny') throw new ModelError('invalid', 'Invalid approval decision');
     if (typeof approval !== 'string' || !/^[a-f0-9-]{6,36}$/i.test(approval)) return { result: { status: 'missing' } };
     const pending = await readItems<{ id: string; title: string }>(applicationCall, 'approvals.list', { status: 'open' });
     const matches = pending.filter(item => item.id.startsWith(approval));

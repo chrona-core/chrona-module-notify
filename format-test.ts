@@ -175,39 +175,45 @@ try {
   process.env.CHRONA_DATA = sdkDir;
   let mod: Awaited<ReturnType<typeof startModule>> | undefined;
   try {
-    const start = () => startModule("index.ts", { stubs: { "modules.list": () => ({ items: testDirectory().modules, nextCursor: null }), "modules.tools": () => ({ items: testDirectory().tools, nextCursor: null }), "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }) } });
+    const directory = testDirectory();
+    const delivery = directory.tools[0]!;
+    const callId = "sdk-delivery";
+    const deliveries: { key: string; args: Record<string, unknown> }[] = [];
+    const start = () => startModule("index.ts", { stubs: {
+      "modules.list": () => ({ items: directory.modules, nextCursor: null }),
+      "module-callback.describe": () => ({ moduleId: channelOwner.moduleId, hash: channelOwner.hash,
+        tool: "deliver", input: delivery.inputSchema, output: delivery.outputSchema, readOnly: false }),
+      "module-callback.enqueue": ({ callbackId, key, args }) => {
+        assert.equal(callbackId, "sdk-mounted-delivery");
+        deliveries.push({ key: String(key), args: args as Record<string, unknown> });
+        return { callId, status: "queued" };
+      },
+      "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }),
+    } });
     mod = await start();
     let n = 0;
     const tool = (id: string, args: Record<string, unknown>) => mod!.send({ trigger: { kind: "tool", id, args, firedAt: new Date(noon.getTime() + n++ * 1000).toISOString(), caller: id === "routing" ? { kind: 'owner', via: null } : id === "channel" ? channelOwner : kernel }, now: noon.toISOString(), params: {} });
     assert.equal((await tool("send", message("sdk-bad", { format: "html" }))).result!.result.error, "invalid");
-    await tool("channel", { channel: "chrona_qqbot", tool: "deliver", ready: true, at: noon.toISOString() });
+    assert.deepEqual((await tool("channel", { channel: "chrona_qqbot", tool: "deliver", callbackId: "sdk-mounted-delivery", ready: true, at: noon.toISOString() })).result!.result, { ready: true });
     const routing = await tool('routing', {});
     await tool('routing', { receiveChannel: 'chrona_qqbot', allowReceiving: true, receiveRevision: routing.result.result.channels[0].receiveRevision });
     await tool('routing', { primary: 'chrona_qqbot' });
     const queued = await tool("send", message("sdk-md", { format: "markdown", responds: true }));
     const id = queued.result!.result.id;
-    const deliveries = () => mod!.calls.filter((c: { params: { target?: unknown } }) => targetName(c.params.target) === "qq.deliver");
-    for (let i = 0; i < 200 && !deliveries().length; i++) await Bun.sleep(10);
-    assert.equal(deliveries().length, 1); const call = deliveries()[0]!;
-    assert.equal((call.params.args as any).format, "markdown");
+    for (let i = 0; i < 200 && !deliveries.length; i++) await Bun.sleep(10);
+    assert.equal(deliveries.length, 1); const call = deliveries[0]!;
+    assert.equal(call.args.format, "markdown");
     // Seeing the stub call precedes the app receiving its enqueue receipt.
     // Restart only once the persisted row owns that call, as this case tests
     // receipt recovery rather than cancellation of an unresolved enqueue.
     const persisted = openStore(sdkDir);
     try {
-      for (let i = 0; i < 200 && persisted.byId(id)?.call_id !== call.id; i++) await Bun.sleep(10);
-      assert.equal(persisted.byId(id)?.call_id, call.id);
+      for (let i = 0; i < 200 && persisted.byId(id)?.call_id !== callId; i++) await Bun.sleep(10);
+      assert.equal(persisted.byId(id)?.call_id, callId);
     } finally { persisted.close(); }
     await mod.stop(); mod = await start();
     assert.equal((await tool("list", {})).result!.result.items.find((r: any) => r.id === id).format, "markdown");
-    await mod.send({ trigger: { kind: "call_result", id: "call", firedAt: noon.toISOString(), callId: call.id, target: "qq.deliver", key: String(call.params.key), status: "succeeded", output: { outcome: "accepted", receiptRef: "stub-only" } }, now: noon.toISOString(), params: {} });
+    await mod.send({ trigger: { kind: "call_result", id: "call", firedAt: noon.toISOString(), callId: callId, target: "qq.deliver", key: call.key, status: "succeeded", output: { outcome: "accepted", receiptRef: "stub-only" } }, now: noon.toISOString(), params: {} });
     assert.equal((await tool("list", {})).result!.result.items.find((r: any) => r.id === id).status, "sent");
   } finally { if (mod) await mod.stop(); process.env.CHRONA_DATA = previousData; }
 } finally { await rm(root, { recursive: true, force: true }); }
-
-function targetName(raw: unknown): string {
-  if (typeof raw === "string") return raw;
-  const target = raw as { moduleId: string; tool: string };
-  const names: Record<string, string> = {};
-  return `${names[target.moduleId] ?? target.moduleId.replace(/-id$/, "")}.${target.tool}`;
-}

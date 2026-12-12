@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { basename, dirname, join } from "node:path";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { moduleManifestSchema } from "../Chrona/packages/contracts/src/steward";
 import { agentFixture } from "../chrona-module-pi/integration/agent-application.fixtures";
 import { installTestModuleVersion } from "../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
 import { snapshotModuleMaterial, storeVersionMaterial } from "../Chrona/packages/kernel/src/modules/module-artifacts";
@@ -32,7 +32,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     const notify = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "notify" } });
     const material = await snapshotModuleMaterial(dirname(import.meta.dir), basename(import.meta.dir));
     const hash = await storeVersionMaterial(join(f.ports.dataDir, "platform"), material);
-    await f.ports.db.moduleVersion.create({ data: { moduleId: notify.id, hash, manifest: { ...parsed, uses: [...parsed.uses, "transport.deliver"] }, source: "user", status: "approved", intent: {}, report: {} } });
+    await f.ports.db.moduleVersion.create({ data: { moduleId: notify.id, hash, manifest: parsed, source: "user", status: "approved", intent: {}, report: {} } });
     await f.ports.db.module.update({ where: { id: notify.id }, data: { activeHash: hash } });
     const web = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "web" } });
     const adapter = parsed.tools.find(tool => tool.name === "ui-settings")!;
@@ -53,7 +53,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     expect((await callSync(f.ports, owner, "notify.ui-settings", {})).output).toEqual(saved);
     expect((await callSync(f.ports, owner, "notify.settings", {})).output).toEqual({ settings: saved.settings });
     const transport = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: 'transport', status: 'active' } });
-    const transportManifest = moduleManifestSchema.parse({ name: 'transport', entry: 'index.ts', tests: ['test.ts'], effects: [], uses: ['notify.channel', 'notify.approval-decision'], tools: [{
+    const transportManifest = moduleManifestSchema.parse({ name: 'transport', entry: 'index.ts', tests: ['test.ts'], effects: [], uses: ['notify.channel', 'notify.approval-decision', 'module-callback.mount'], tools: [{
       name: 'deliver', description: 'Fixture delivery', visibility: ['modules'], parameters: {
         type: 'object', required: ['key', 'title', 'body'], properties: {
           ...Object.fromEntries(['key', 'title', 'body', 'format', 'link', 'recipient', 'approval', 'binding'].map(key => [key, { type: 'string' }])), scoped: { type: 'boolean' },
@@ -64,8 +64,9 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     const transportHash = await installTestModuleVersion(f.ports, transport, transportManifest, 'notify-approval-transport',
       "import { on } from 'chrona'; on('tool', async () => ({result:{outcome:'accepted', receiptRef:'fixture'}}));");
     const channelOrigin = { ...kernelOrigin(f.workspaceId), caller: { kind: 'module' as const, module: 'transport', moduleId: transport.id, hash: transportHash } };
+    const { callbackId } = (await callSync(f.ports, channelOrigin, 'module-callback.mount', { recipientId: notify.id, tool: 'deliver' })).output as { callbackId: string };
     const channel = { channel: 'transport', binding: 'fixture-account' };
-    expect((await callSync(f.ports, channelOrigin, 'notify.channel', { ...channel, tool: 'deliver', ready: true, approvalCapable: true, at: new Date().toISOString() })).output).toEqual({ ready: true });
+    expect((await callSync(f.ports, channelOrigin, 'notify.channel', { ...channel, tool: 'deliver', callbackId, ready: true, approvalCapable: true, at: new Date().toISOString() })).output).toEqual({ ready: true });
     const { channels } = (await callSync(f.ports, owner, 'web.notify-routing', {})).output as { channels: { receiveRevision: string }[] };
     await callSync(f.ports, owner, 'web.notify-routing', { receiveChannel: channel.channel, allowReceiving: true, receiveRevision: channels[0]!.receiveRevision });
     const route = (await callSync(f.ports, owner, 'web.notify-routing', { primary: channel.channel })).output as { approvalRevision: string };
@@ -84,7 +85,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     expect(await f.ports.db.approval.findUnique({ where: { id: approval.id } })).toMatchObject({ status: 'denied' });
     const origin = { ...kernelOrigin(f.workspaceId), caller: { kind: "module" as const, module: "web", moduleId: web.id, hash: webHash } };
     await callSync(f.ports, owner, 'web.notify-routing', { primary: 'in_app' });
-    const register = (binding: string) => callSync(f.ports, channelOrigin, 'notify.channel', { ...channel, binding, requestAccess: true, tool: 'deliver', ready: true, approvalCapable: true, at: new Date().toISOString() });
+    const register = (binding: string) => callSync(f.ports, channelOrigin, 'notify.channel', { ...channel, binding, requestAccess: true, tool: 'deliver', callbackId, ready: true, approvalCapable: true, at: new Date().toISOString() });
     const requestTitle = 'notify：允许 transport 接收通知并处理审批';
     async function waitFor<T>(read: () => Promise<T>, accepts: (value: T) => boolean): Promise<T> {
       for (let tries = 0; tries < 40; tries++) {
@@ -129,7 +130,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     const principal = { workspaceId: f.workspaceId, ownerId: 'owner', caller: { kind: 'module' as const, moduleId: chat.id, hash: chatHash } };
     const { contextId } = await admitContextPrimitive(f.ports, principal, 'context', { requestKey: 'notify-retry-chat' }) as { contextId: string };
     await admitContextPrimitive(f.ports, principal, 'run', { requestKey: 'notify-retry-run', contextId,
-      lane: 'background', prompt: 'Request channel access again', tools: ['notify.routing'], content: [] });
+      lane: 'background', prompt: 'Request channel access again', tools: ['notify.routing'], attachments: [] });
     const run = (await createRuns(f.ports, f.workspaceId).claimNext('background'))!;
     const runTools = (await contextRunTools(f.ports, run))!;
     const invokeRouting = (args: Record<string, unknown>) => callContextTool(f.ports, runTools, 'm_notify_routing', args, { deadline: Date.now() + 5000 });

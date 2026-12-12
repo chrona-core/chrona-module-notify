@@ -13,8 +13,9 @@ export type CallResult = { callId: string; status: "succeeded" | "failed" | "unk
 type Ports = {
   store: Store; publicUrl: string | null;
   listModules(): Promise<ModuleIdentity[]>;
+  mounted?: true;
   describeTools(): Promise<Callback[]>;
-  call(target: string, args: Record<string, unknown>, options: { mode: "async"; key: string; reply: boolean; expectedTarget: { moduleId: string; hash?: string } }): Promise<CallReply>;
+  call(target: string, args: Record<string, unknown>, options: { mode: "async"; key: string; reply: boolean; expectedTarget: { moduleId: string; hash?: string }; callbackId?: string }): Promise<CallReply>;
   status(callId: string): Promise<CallReply>;
   authorizeFollowUp?(moduleId: string, key: string, session: string): Promise<boolean>;
   requestChannelAccess?(key: string, channel: RegisteredChannel): Promise<CallReply>;
@@ -23,7 +24,7 @@ type Ports = {
 };
 type Args = Record<string, unknown>;
 type ImportedArgs = Args & { idempotencyKey: string; title: string };
-type Channel = { module: string; moduleId: string; tool: string; ready: boolean; at: number; revision: string; approvalCapable?: boolean; requestAccess?: boolean; followUpCapable?: boolean; binding?: string; hash?: string; invalid?: boolean };
+type Channel = { callbackId?: string; statusCallbackId?: string; module: string; moduleId: string; tool: string; ready: boolean; at: number; revision: string; approvalCapable?: boolean; requestAccess?: boolean; followUpCapable?: boolean; binding?: string; hash?: string; invalid?: boolean };
 type RegisteredChannel = Channel & { name: string };
 type Attempt = RegisteredChannel & { includeApproval?: boolean };
 type FollowUpRoute = RegisteredChannel & { hours: number; receiving: string };
@@ -65,9 +66,11 @@ class NotifyRuntime {
   private readonly withdrawChannelAccess: Ports['withdrawChannelAccess'];
   private readonly listModules: Ports["listModules"];
   private readonly describeTools: Ports["describeTools"];
+  private readonly mounted: boolean;
   private fingerprint: string | null = null;
   private directory: Directory = { modules: [], tools: [] };
-  constructor({ store, publicUrl, call, status, listModules, describeTools, authorizeFollowUp, requestChannelAccess, channelAccessStatus, withdrawChannelAccess }: Ports) {
+  constructor({ store, publicUrl, call, mounted, status, listModules, describeTools, authorizeFollowUp, requestChannelAccess, channelAccessStatus, withdrawChannelAccess }: Ports) {
+    this.mounted = mounted === true;
     this.store = store;
     this.base = (publicUrl ?? "").replace(/\/$/, "");
     this.callPort = call;
@@ -83,7 +86,7 @@ class NotifyRuntime {
     const modules = await this.listModules();
     if (!Array.isArray(modules)) throw new Error("Module directory unavailable");
     const fingerprint = JSON.stringify(modules.map(module => JSON.stringify([module.id, module.status, module.activeHash])).sort());
-    const tools = !force && fingerprint === this.fingerprint ? this.directory.tools : await this.describeTools();
+    const tools = this.mounted ? [] : !force && fingerprint === this.fingerprint ? this.directory.tools : await this.describeTools();
     if (!Array.isArray(tools)) throw new Error("Module directory unavailable");
     const directory = { modules, tools };
     this.directory = directory;
@@ -92,19 +95,22 @@ class NotifyRuntime {
     for (const channel of this.channels()) {
       const owner = directory.modules.find(module => module.id === channel.moduleId && module.name === channel.module);
       if (!owner) this.store.db.run("DELETE FROM kv WHERE key = ?", [`channel:${channel.name}`]);
-      else if (owner.status === "active" && !callbackReady(directory, channel.moduleId, channel.module, channel.tool))
+      else if (!this.mounted && owner.status === "active" && !callbackReady(directory, channel.moduleId, channel.module, channel.tool))
         this.store.set(`channel:${channel.name}`, JSON.stringify({ ...channel, invalid: true }));
     }
   }
   private usable(channel: Channel) {
-    return !channel.invalid && channel.ready && callbackReady(this.directory, channel.moduleId, channel.module, channel.tool);
+    if (channel.invalid || !channel.ready) return false;
+    if (!this.mounted) return callbackReady(this.directory, channel.moduleId, channel.module, channel.tool);
+    return !!channel.callbackId && this.directory.modules.some(module => module.id === channel.moduleId &&
+      module.name === channel.module && module.status === "active" && module.activeHash === channel.hash);
   }
   /** Old readiness-only records are not registrations: wait for their owner to register again. */
   private channels() {
     return (this.store.db.query("SELECT key, value FROM kv WHERE key LIKE 'channel:%' ORDER BY key").all() as { key: string; value: string }[])
       .map(row => {
-        const { module, moduleId, tool, ready, at, revision, invalid, approvalCapable, requestAccess, followUpCapable, binding, hash } = JSON.parse(row.value) as Channel;
-        return { name: row.key.slice(8), module, moduleId, tool, ready, at, revision, invalid, approvalCapable, requestAccess, followUpCapable, binding, hash };
+        const { module, moduleId, tool, ready, at, revision, invalid, approvalCapable, requestAccess, followUpCapable, binding, hash, callbackId, statusCallbackId } = JSON.parse(row.value) as Channel;
+        return { name: row.key.slice(8), module, moduleId, tool, ready, at, revision, invalid, approvalCapable, requestAccess, followUpCapable, binding, hash, callbackId, statusCallbackId };
       })
       .filter(channel => channel.module && channel.moduleId && channel.tool);
   }
@@ -116,8 +122,8 @@ class NotifyRuntime {
   }
   private followUpReady(channel: RegisteredChannel) {
     return channel.followUpCapable && channel.binding && this.receiving(channel) && this.usable(channel) && this.directory.modules.some(module =>
-      module.id === channel.moduleId && module.activeHash === channel.hash) && this.directory.tools.some(tool =>
-      tool.moduleId === channel.moduleId && (tool.label ?? tool.target) === `${channel.module}.follow-up-status`);
+      module.id === channel.moduleId && module.activeHash === channel.hash) && (this.mounted ? !!channel.statusCallbackId : this.directory.tools.some(tool =>
+      tool.moduleId === channel.moduleId && (tool.label ?? tool.target) === `${channel.module}.follow-up-status`));
   }
   private primaryChannel(channels: RegisteredChannel[]) {
     const saved = this.store.get('primary-channel');
@@ -276,8 +282,9 @@ class NotifyRuntime {
   private async dispatch(row: Row, attempts: number, now: Date) {
     const saved = this.store.get(`attempt:${row.id}:${attempts}`);
     const channel = saved ? JSON.parse(saved) as Attempt : null;
+    const current = channel && this.channels().find(item => item.name === channel.name);
     // Recovery must never choose a new target after an enqueue receipt was lost.
-    if (!channel || !this.usable(channel)) {
+    if (!channel || !this.usable(channel) || this.mounted && (!current?.ready || current.revision !== channel.revision)) {
       this.finish(row, { outcome: "uncertain", error: "Original delivery target is unavailable or changed; verify its receipt" }, attempts, now);
       return;
     }
@@ -296,7 +303,7 @@ class NotifyRuntime {
       ...(row.approval_id && channel.includeApproval ? { approval: row.approval_id, scoped: row.scoped === 1 } : {}) };
     try {
       // Async with the attempt in the key: a repeat after a crash returns the same call instead of sending twice.
-      const reply = await this.callPort(`${channel.module}.${channel.tool}`, args, { mode: "async", key: `deliver:${row.id}:${attempts}`, reply: true, expectedTarget: { moduleId: channel.moduleId, ...(followUp || channel.includeApproval ? { hash: channel.hash } : {}) } });
+      const reply = await this.callPort(`${channel.module}.${channel.tool}`, args, { callbackId: channel.callbackId, mode: "async", key: `deliver:${row.id}:${attempts}`, reply: true, expectedTarget: { moduleId: channel.moduleId, ...(followUp || channel.includeApproval ? { hash: channel.hash } : {}) } });
       this.store.update(row.id, { call_id: reply.callId });
       if (["succeeded", "failed", "unknown"].includes(reply.status)) this.result({ ...reply, status: reply.status as CallResult["status"] }, now);
     } catch (error) {
@@ -412,7 +419,7 @@ class NotifyRuntime {
             const routed = this.routing({ primary });
             if ("error" in routed) return routed;
           }
-          return this.settings({ settings: JSON.stringify(settings) }, now);
+          return this.saveSettings(settings, now);
         })();
         if ("error" in saved) return saved;
       }
@@ -433,9 +440,12 @@ class NotifyRuntime {
     let value: unknown;
     try { value = JSON.parse(String(args.settings)); } catch { return { error: "invalid", message: "settings must be JSON" }; }
     if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join(",") !== "dailyCap,digestAt,quietHours,timezone" || !validSettings(value as Settings)) return { error: "invalid", message: "Invalid notification settings" };
-    this.store.set("settings", JSON.stringify(value));
+    return this.saveSettings(value as Settings, now);
+  }
+  private saveSettings(settings: Settings, now: Date) {
+    this.store.set("settings", JSON.stringify(settings));
     this.store.set("settings_at", String(now.getTime()));
-    return { settings: value as Settings };
+    return { settings };
   }
   private uiSettings(args: Args, now: Date) {
     if (args.form !== undefined) {
@@ -505,10 +515,10 @@ class NotifyRuntime {
     if (previous?.moduleId && previous.moduleId !== caller.moduleId) return { error: "forbidden", message: "Channel belongs to another module" };
     if (previous?.moduleId && previous.at! > at) return { ignored: true };
     const owner = this.directory.modules.find(module => module.id === caller.moduleId && module.name === caller.module);
-    if (owner?.activeHash !== caller.hash || !callbackReady(this.directory, caller.moduleId, caller.module, tool))
+    if (owner?.activeHash !== caller.hash || (this.mounted ? typeof args.callbackId !== "string" : !callbackReady(this.directory, caller.moduleId, caller.module, tool)))
       return { error: "forbidden", message: "Delivery tool must belong to the active caller and accept the notification protocol; register again after fixing it" };
     const unchanged = !previous?.invalid && previous?.module === caller.module && previous.moduleId === caller.moduleId
-      && previous.tool === tool && previous.ready === (args.ready === true) && previous.approvalCapable === (args.approvalCapable === true || undefined)
+      && previous.tool === tool && previous.callbackId === args.callbackId && previous.statusCallbackId === args.statusCallbackId && previous.ready === (args.ready === true) && previous.approvalCapable === (args.approvalCapable === true || undefined)
       && previous.followUpCapable === (args.followUpCapable === true || undefined)
       && (args.approvalCapable !== true && args.followUpCapable !== true || previous.hash === caller.hash && previous.binding === args.binding);
     const revision = unchanged ? previous.revision! : randomUUID();
@@ -524,7 +534,7 @@ class NotifyRuntime {
         const legacyKey = this.channelAccessKey(prior, previous.hash);
         if (!this.store.get(key) && this.store.get(legacyKey) === 'done') this.store.set(key, 'done');
       }
-      this.store.set(`channel:${name}`, JSON.stringify({ module: caller.module, moduleId: caller.moduleId, tool, ready: args.ready === true, at, revision, ...(args.approvalCapable === true || args.followUpCapable === true ? { hash: caller.hash, binding: typeof args.binding === 'string' ? args.binding : undefined } : {}),
+      this.store.set(`channel:${name}`, JSON.stringify({ module: caller.module, moduleId: caller.moduleId, tool, ready: args.ready === true, at, revision, ...(this.mounted ? { callbackId: String(args.callbackId), statusCallbackId: text(args.statusCallbackId) ?? undefined, hash: caller.hash } : {}), ...(args.approvalCapable === true || args.followUpCapable === true ? { hash: caller.hash, binding: typeof args.binding === 'string' ? args.binding : undefined } : {}),
         ...(args.approvalCapable === true ? { approvalCapable: true, requestAccess: args.requestAccess === true } : {}), ...(args.followUpCapable === true ? { followUpCapable: true } : {}) } satisfies Channel));
     })();
     return { ready: args.ready === true };
@@ -629,7 +639,7 @@ class NotifyRuntime {
     if (!row || !stored) return { status: 'missing', key: row?.key, route: null };
     const route = JSON.parse(stored) as FollowUpRoute;
     const current = this.channels().find(channel => channel.name === route.name && channel.moduleId === route.moduleId);
-    if (!route.receiving || this.receiving(route) !== route.receiving || !current || current.revision !== route.revision || current.hash !== route.hash) {
+    if (!route.receiving || this.receiving(route) !== route.receiving || !current || !this.usable(current) || current.revision !== route.revision || current.hash !== route.hash) {
       return { status: 'failed', key: row.key, route: null };
     }
     return { status: this.view(row).status, key: row.key, route };
