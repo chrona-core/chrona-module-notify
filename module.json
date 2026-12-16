@@ -639,7 +639,7 @@
     },
     {
       "name": "list",
-      "description": "Recent notifications, newest first.",
+      "description": "Recent notifications, newest first. Set failedOnly to match the failed count, including uncertain deliveries.",
       "visibility": [
         "kernel",
         "owner"
@@ -755,7 +755,8 @@
         "properties": {
           "limit": {
             "type": "number"
-          }
+          },
+          "failedOnly": { "type": "boolean" }
         }
       }
     },

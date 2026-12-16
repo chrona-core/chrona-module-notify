@@ -646,7 +646,8 @@ class NotifyRuntime {
   }
   private list(args: Args) {
     const limit = Math.max(1, Math.min(50, Math.trunc(Number(args.limit)) || 20));
-    return { items: this.store.rows("SELECT * FROM notifications WHERE status != 'suppressed' ORDER BY created_at DESC, id DESC LIMIT ?", limit).map(row => this.view(row)) };
+    const filter = args.failedOnly === true ? "status IN ('failed', 'uncertain')" : "status != 'suppressed'";
+    return { items: this.store.rows(`SELECT * FROM notifications WHERE ${filter} ORDER BY created_at DESC, id DESC LIMIT ?`, limit).map(row => this.view(row)) };
   }
   private counts() {
     const count = (first: string, second: string) => (this.store.db.query("SELECT COUNT(*) AS n FROM notifications WHERE status IN (?, ?)").get(first, second) as { n: number }).n;

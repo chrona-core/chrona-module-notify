@@ -27,6 +27,7 @@ test.each([
   { name: "failed", statuses: ["failed", "failed"], queued: 0, failed: 2 },
   { name: "uncertain", statuses: ["uncertain", "uncertain"], queued: 0, failed: 2 },
   { name: "other statuses", statuses: ["sent", "folded", "suppressed"], queued: 0, failed: 0 },
+  { name: "older than the recent list", statuses: [...Array(51).fill("sent"), "failed", "uncertain"], queued: 0, failed: 2 },
   { name: "mixed", statuses: ["queued", "sending", "failed", "uncertain", "sent", "folded", "suppressed"], queued: 2, failed: 2 },
 ])("[NOTIFY-012] counts and status use the same queue semantics: $name", async ({ statuses, queued, failed }) => {
   const dir = await mkdtemp("/tmp/chrona-notify-counts-"), store = openStore(dir);
@@ -43,6 +44,8 @@ test.each([
       status, title: "Count", body: "Body", recipient: null, link: null, created_at: at.getTime() - i * 86_400_000,
       channel: i % 2 ? "transport" : "in_app" });
     const before = store.rows("SELECT * FROM notifications ORDER BY key");
+    const issues = notify.handle("list", { failedOnly: true, limit: 50 }, kernel, at) as { items: { status: string }[] };
+    expect(issues.items.map(item => item.status)).toEqual(statuses.filter(status => status === "failed" || status === "uncertain").slice(0, 50));
     for (let i = 0; i < 2; i++) expect(notify.handle("counts", {}, kernel, at)).toEqual({ queued, failed });
     expect(notify.handle("status", {}, kernel, at)).toEqual({ chat: { channel: "in_app", bound: false, sentToday: 0 }, queued, failed });
     expect(directoryCalls).toBe(0);
