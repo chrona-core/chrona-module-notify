@@ -217,10 +217,11 @@ class NotifyRuntime {
     return { id: row.id, moduleId: row.module_id, sessionId: row.session_id, level: row.level, channel: row.channel, status: row.status === "sending" ? "queued" : row.status,
       title: row.title, body: row.body, format: row.format, link: row.link, attempts: row.attempts, lastError: row.last_error, createdAt: iso(row.created_at)!, sentAt: iso(row.sent_at), feedback: row.feedback };
   }
-  private sentToday(now: Date, settings: Settings) {
+  private sentToday(now: Date, settings: Settings, includeQueued = true) {
     const day = localDayKey(now, settings.timezone);
     return this.store.rows("SELECT * FROM notifications WHERE level = 'now' AND responds = 0 AND key NOT LIKE 'digest:%' AND (sent_at >= ? OR status IN ('queued', 'sending'))", now.getTime() - 2 * DAY)
-      .filter(row => localDayKey(new Date(row.sent_at ?? row.created_at), settings.timezone) === day).length;
+      .filter(row => row.status === 'sending' || (includeQueued || row.status !== 'queued') &&
+        localDayKey(new Date(row.sent_at ?? row.created_at), settings.timezone) === day).length;
   }
   private sendKey(args: Args, caller: Caller) { return caller.kind === "module" ? `module:${caller.moduleId}:${String(args.key)}` : String(args.key); }
   receiptStatus(args: Args, caller: Caller) {
@@ -254,6 +255,11 @@ class NotifyRuntime {
     const hours = Number(args.followUpHours);
     const mind = followUp && caller.kind === 'module' && this.directory.modules.some(entry =>
       entry.name === 'mind' && entry.id === caller.moduleId && entry.status === 'active' && entry.activeHash === caller.hash);
+    const link = trusted && typeof args.approval === 'string' ? `/today?approval=${encodeURIComponent(args.approval)}`
+      : trusted && typeof args.run === 'string' ? '/chat?' + new URLSearchParams({ noticeRun: args.run,
+        ...(typeof args.questionId === 'string' && { question: args.questionId }) })
+      : session ? app === 'chat' ? `/chat?conversation=${encodeURIComponent(session)}` : '/chat'
+      : moduleId ? `/modules/${encodeURIComponent(moduleId)}` : null;
     const target = followUp && Number.isInteger(hours) && hours >= 1 && hours <= 168 && mind && session && !responds && args.urgent !== true && args.level === 'now' && route === 'send' && this.channels().find(channel =>
       channel.moduleId === args.followUpSource && this.followUpReady(channel));
     if (followUp && route !== 'send') return { error: 'unavailable', reason: reason ?? 'web-only', message: 'Notification preferences defer this follow-up' };
@@ -262,7 +268,7 @@ class NotifyRuntime {
       const inserted = this.store.insert({ key, module_id: moduleId, app, session_id: session, approval_id: trusted ? text(args.approval) : null, scoped: args.scoped === true ? 1 : 0,
         level: requested, web: route === "web" ? 1 : 0, responds: responds ? 1 : 0, status: route === "fold" ? "folded" : "queued",
         title: String(args.title), body: String(args.body), format: formatOf(args.format)!, recipient: text(args.recipient),
-        link: trusted && typeof args.approval === 'string' ? `${this.base}/today` : session ? app === "chat" ? `${this.base}/chat?conversation=${encodeURIComponent(session)}` : `${this.base}/chat` : moduleId ? `${this.base}/modules/${encodeURIComponent(moduleId)}` : null, created_at: now.getTime() });
+        link: link ? this.base + link : null, created_at: now.getTime() });
       // Subject module_id and key prefixes do not establish who originated a notice.
       this.store.set(`source:${inserted.id}`, caller.kind === "module" ? "module" : "kernel");
       if (target) this.store.set(`follow-up:${inserted.id}`, JSON.stringify({ ...target, hours, receiving: this.receiving(target)! } satisfies FollowUpRoute));
@@ -342,6 +348,14 @@ class NotifyRuntime {
           this.store.db.query("UPDATE notifications SET next_attempt_at = ? WHERE id = ? AND status = 'queued'").run(now.getTime() + 60_000, row.id);
           continue;
         }
+      }
+      // Queued rows reserve on admission day. Check actual capacity again after midnight.
+      if (row.level === 'now' && !row.responds && !row.key.startsWith('digest:') &&
+          this.sentToday(now, settings, false) >= settings.dailyCap) {
+        if (this.store.get(`follow-up:${row.id}`)) {
+          this.finish(row, { outcome: 'rejected', retryable: false, error: 'Daily notification cap reached' }, attempts, now);
+        } else this.store.update(row.id, { status: 'folded', next_attempt_at: null });
+        continue;
       }
       // The channel is chosen when sending: no registered, ready channel falls back to the web.
       const channel = this.channelFor(row);
@@ -489,7 +503,10 @@ class NotifyRuntime {
     const key = String(args.key), row = this.store.byKey(key);
     // A tombstone also drops a send that arrives later with the same key.
     if (!row) this.store.insert({ key, module_id: null, app: null, session_id: null, approval_id: null, scoped: 0, level: "web", web: 1, responds: 0, status: "suppressed", title: "", body: "", recipient: null, link: null, created_at: now.getTime() });
-    else if (["queued", "folded"].includes(row.status)) this.store.db.transaction(() => {
+    else if (row.status === 'sending' && !row.call_id) {
+      // Without a call ID we cannot distinguish an unsent attempt from a lost receipt.
+      this.store.update(row.id, { status: 'uncertain', last_error: 'Withdrawn before delivery could be confirmed' });
+    } else if (["queued", "folded"].includes(row.status)) this.store.db.transaction(() => {
       this.store.update(row.id, { status: "suppressed" });
       if (row.digest_id) this.recomposeDigest(row.digest_id);
     })();
@@ -675,7 +692,7 @@ class NotifyRuntime {
   private approval(args: Args, caller: Caller, now: Date) {
     if (caller.kind !== "kernel") return { error: "forbidden", message: "Only Chrona may announce an approval" };
     return this.send({ key: `approval:${args.approval}`, approval: args.approval, module: args.module, scoped: false, level: "now", responds: true,
-      title: `需要你批准：${args.title}`, body: approvalNoticeBody({ action: String(args.action), detail: args.detail as string | null, preview: args.preview as string | null }) }, caller, now);
+      title: `需要你批准：${args.title}`.slice(0, 200), body: approvalNoticeBody({ action: String(args.action), detail: args.detail as string | null, preview: args.preview as string | null }) }, caller, now);
   }
   private lifecycle(args: Args, caller: Caller, now: Date) {
     if (caller.kind !== "kernel") return { error: "forbidden", message: "Only Chrona may announce runtime facts" };

@@ -286,6 +286,16 @@ test("an incomplete backlog cannot starve ordinary sends behind fifty gated noti
   expect(f.store.rows("SELECT * FROM notifications WHERE key LIKE 'internal-%' AND attempts > 0")).toEqual([]);
 });
 
+test("[NOTIFY-019] a withdrawn sending attempt without a receipt is never enqueued on restart", async () => {
+  const f = await fixture();
+  await ingestKernelFacts(f.store, f.notify, pageCall([notice("expired")]), morning);
+  const row = f.store.byKey("expired")!;
+  f.store.update(row.id, { status: "sending", attempts: 1, call_at: morning.getTime(), call_id: null });
+  await tickNotify(f.store, f.create(), pageCall([], ["expired"]), noon);
+  expect(f.store.byKey("expired")).toMatchObject({ status: "uncertain", attempts: 1 });
+  expect(f.calls).toHaveLength(0);
+});
+
 test("nonconsumer recovery polls known receipts but cannot redispatch a kernel call without an enqueue receipt", async () => {
   const f = await fixture();
   await ingestKernelFacts(f.store, f.notify, pageCall([notice("no-receipt"), notice("known-receipt")]), morning);

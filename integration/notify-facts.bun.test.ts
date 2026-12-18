@@ -27,6 +27,21 @@ test("notification preferences persist privately and reject malformed changes wi
   expect(store.rows("SELECT * FROM notifications")).toEqual([]);
 });
 function notice(id: string, key = id): Fact { return { id, at: "2026-11-08T12:00:00Z", type: "lifecycle", data: { key, fact: { kind: "module-paused", app: key } } }; }
+test("[NOTIFY-023] each question and approval has an independent destination", async () => {
+  const { store, notify, now } = await fixture();
+  const facts: Fact[] = ["one", "two"].map(questionId => ({ id: questionId, at: now.toISOString(), type: "notice",
+    data: { key: "q:" + questionId, kind: "provider-input-required", run: "run/a", questionId } }));
+  facts.push({ id: "a", at: now.toISOString(), type: "approval", data: { approval: "a1", title: "A".repeat(200), action: "test", detail: "", preview: "" } });
+  let accepted = false;
+  await ingestKernelFacts(store, notify, async (target, args) => {
+    if (target === "activity.facts") return { revision: "r", facts: accepted ? [] : facts };
+    if (target === "activity.withdrawals") return { withdrawn: [] };
+    accepted = true; return { acknowledged: args.ids };
+  }, now);
+  for (const id of ["one", "two"]) expect(store.byKey("q:" + id)?.link).toBe("/chat?noticeRun=run%2Fa&question=" + id);
+  expect(store.byKey("approval:a1")?.title).toHaveLength(200);
+  expect(store.byKey("approval:a1")?.link).toBe("/today?approval=a1");
+});
 test("Notify renders structural runtime facts and chooses alert and activation policy locally", async () => {
   const { store, notify, now } = await fixture();
   notify.handle("settings", { settings: JSON.stringify({ dailyCap: 0, timezone: "UTC", digestAt: "18:00", quietHours: null }) }, { kind: "owner", via: null }, now);
@@ -41,7 +56,8 @@ test("Notify renders structural runtime facts and chooses alert and activation p
     accepted = true; return { acknowledged: args.ids };
   }, now)).toBe(true);
   expect(store.byKey("provider:run-a")).toMatchObject({ title: "处理需要你的输入", level: "now", status: "queued", session_id: "session-a" });
-  expect(store.byKey("provider:run-a")?.body).toContain("run-a");
+  expect(store.byKey("provider:run-a")?.body).not.toContain("run-a");
+  expect(store.byKey("provider:run-a")?.link).toBe("/chat?noticeRun=run-a");
   expect(store.byKey("activation")).toMatchObject({ title: "应用 app-a 已自动更新", level: "digest", status: "folded" });
   expect(store.byKey("activation")?.body).toContain("hash-a");
   expect(store.get("kernel-facts:staged")).toBeNull();

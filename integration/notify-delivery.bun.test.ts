@@ -12,6 +12,21 @@ function configure(fixture: Awaited<ReturnType<typeof notifyDeliveryFixture>>, n
   expect(fixture.notify.handle("settings", { settings: JSON.stringify(value) }, kernel, now)).toEqual({ settings: value });
 }
 
+test('[NOTIFY-023] the transport receives absolute question and Chat links once', async () => {
+  const fixture = await notifyDeliveryFixture(at, 'https://chrona.example');
+  try {
+    configure(fixture, at, { dailyCap: 5 });
+    const chat = { kind: 'module', module: 'chat', moduleId: 'chat-id', hash: 'h' } as const;
+    const notice = { level: 'now', title: 'Action required', body: 'Open Chat' };
+    fixture.notify.handle('send', { ...notice, key: 'input', run: 'a/b', questionId: 'q&1', responds: true }, kernel, at);
+    fixture.notify.handle('send', { ...notice, key: 'error', session: 'c/d' }, chat, at);
+    await fixture.notify.tick(at);
+    expect(fixture.received).toHaveLength(2);
+    expect(fixture.received).toContainEqual(expect.objectContaining({ link: 'https://chrona.example/chat?noticeRun=a%2Fb&question=q%261' }));
+    expect(fixture.received).toContainEqual(expect.objectContaining({ link: 'https://chrona.example/chat?conversation=c%2Fd' }));
+  } finally { await fixture.close(); }
+});
+
 test.each([
   { season: "spring forward", first: "2026-03-08T06:59:59Z", sameDay: "2026-03-08T07:00:00Z", midnight: "2026-03-09T04:00:00Z" },
   { season: "fall back", first: "2026-11-01T05:30:00Z", sameDay: "2026-11-01T06:30:00Z", midnight: "2026-11-02T05:00:00Z" },
@@ -40,7 +55,7 @@ test.each([
 
 // A queued reservation is dated at admission while a successful delivery is counted on settlement.
 // Run with --todo to reproduce two proactive receipts on the new local day with a cap of one.
-test.todo("pending delivery from the previous local day shares the new day's proactive cap", async () => {
+test("pending delivery from the previous local day shares the new day's proactive cap", async () => {
   const before = new Date("2026-11-02T04:59:59Z"), midnight = new Date("2026-11-02T05:00:00Z");
   const fixture = await notifyDeliveryFixture(before);
   try {
@@ -49,7 +64,8 @@ test.todo("pending delivery from the previous local day shares the new day's pro
     fixture.send("after-midnight", midnight);
     expect(fixture.received).toHaveLength(0);
     await fixture.notify.tick(midnight);
-    expect(fixture.received).toHaveLength(1);
+    expect(fixture.received.map(item => item.key)).toEqual(['before-midnight']);
+    expect(fixture.store.byKey('after-midnight')?.status).toBe('folded');
   } finally { await fixture.close(); }
 });
 

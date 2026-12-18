@@ -10,7 +10,7 @@ type LifecycleFact =
   | { kind: "schedule-failed"; target: string; status: "failed" | "unknown"; error?: string | null; disconnected?: boolean }
   | { kind: "build-paused"; status: "failed" | "timed_out" | "provider_unavailable" };
 type Fact = { id: string; at: string } & (
-  | { type: "notice"; data: { key: string; kind: "provider-input-required"; run: string; session?: string } }
+  | { type: "notice"; data: { key: string; kind: "provider-input-required"; run: string; questionId?: string; session?: string } }
   | { type: "lifecycle"; data: { key: string; module?: string; session?: string; fact: LifecycleFact } }
   | { type: "approval"; data: { approval: string; title: string; action: string; detail: string; preview: string; module?: string } }
   | { type: "withdraw"; data: { key: string } }
@@ -51,7 +51,8 @@ export async function ingestKernelFacts(store: Store, notify: ReturnType<typeof 
       for (const fact of page.facts) {
         // Notify owns delivery policy and wording, including the provider-input alert.
         const args = fact.type === "notice"
-          ? { key: fact.data.key, session: fact.data.session, title: "处理需要你的输入", body: `运行 ${String(fact.data.run)} 正在等待输入，请打开会话查看并回答。`, level: "now", responds: true }
+          ? { key: fact.data.key, session: fact.data.session, run: fact.data.run, questionId: fact.data.questionId,
+              title: "处理需要你的输入", body: "有一项请求正在等待处理，请打开查看。", level: "now", responds: true }
           : fact.type === "lifecycle" ? { ...fact.data, kind: fact.data.fact.kind, app: ("app" in fact.data.fact ? fact.data.fact.app : undefined), facts: JSON.stringify(fact.data.fact) } : fact.data;
         const result = notify.handle(fact.type === "notice" ? "send" : fact.type, args, { kind: "kernel" }, now) as Record<string, unknown>;
         if (result.error) throw new Error(`Kernel fact ingestion failed: ${String(result.error)}`);
@@ -70,7 +71,7 @@ export async function tickNotify(store: Store, notify: ReturnType<typeof createN
 async function reconcileWithdrawals(store: Store, notify: ReturnType<typeof createNotify>, call: Call, revision: string, now: Date) {
   let cursor = "";
   for (;;) {
-    const rows = store.rows("SELECT * FROM notifications WHERE status IN ('queued', 'folded') AND key > ? ORDER BY key LIMIT 100", cursor);
+    const rows = store.rows("SELECT * FROM notifications WHERE (status IN ('queued', 'folded') OR (status = 'sending' AND call_id IS NULL)) AND key > ? ORDER BY key LIMIT 100", cursor);
     if (!rows.length) return;
     const { withdrawn } = await call("activity.withdrawals", { revision, keys: rows.map(row => row.key) }) as { withdrawn: string[] };
     store.db.transaction(() => { for (const key of withdrawn) notify.handle("withdraw", { key }, { kind: "kernel" }, now); })();

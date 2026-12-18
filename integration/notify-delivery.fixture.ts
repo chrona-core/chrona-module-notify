@@ -18,7 +18,7 @@ type Routing = {
   channels: { name: string; receiving: boolean; ready: boolean; receiveRevision: string }[];
 };
 
-export async function notifyDeliveryFixture(now: Date) {
+export async function notifyDeliveryFixture(now: Date, publicUrl: string | null = null) {
   const dir = await mkdtemp(join(tmpdir(), "chrona-notify-delivery-"));
   let store = openStore(dir);
   const directory = testDirectory(channel);
@@ -39,7 +39,7 @@ export async function notifyDeliveryFixture(now: Date) {
     },
   });
   const create = () => createNotify({
-    store, publicUrl: null,
+    store, publicUrl,
     listModules: async () => directory.modules,
     describeTools: async () => directory.tools,
     async call(target, args, options) {
