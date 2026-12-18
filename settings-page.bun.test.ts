@@ -37,7 +37,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     const web = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "web" } });
     const adapter = parsed.tools.find(tool => tool.name === "ui-settings")!;
     const routing = parsed.tools.find(tool => tool.name === "routing")!;
-    const webManifest = moduleManifestSchema.parse({ name: "web", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["notify.ui-settings", "notify.routing", "approvals.resolve"], admin: true, tools: [{ ...adapter, name: "notify-settings" }, { ...routing, name: "notify-routing" }] });
+    const webManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "web", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["notify.ui-settings", "notify.routing", "approvals.resolve"], admin: true, tools: [{ ...adapter, name: "notify-settings" }, { ...routing, name: "notify-routing" }] });
     const webHash = await installTestModuleVersion(f.ports, web, webManifest, "notify-settings-web",
       "import {chrona,on} from 'chrona'; on('tool', async t=>({result:await chrona.call({moduleId:chrona.dependencies.notify,tool:t.id==='notify-routing'?'routing':'ui-settings'},t.args)}));");
     expect((await callSync(f.ports, owner, "web.notify-routing", { primary: "in_app" })).output).toMatchObject({ primary: "in_app", approvalsAllowed: false });
@@ -53,7 +53,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     expect((await callSync(f.ports, owner, "notify.ui-settings", {})).output).toEqual(saved);
     expect((await callSync(f.ports, owner, "notify.settings", {})).output).toEqual({ settings: saved.settings });
     const transport = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: 'transport', status: 'active' } });
-    const transportManifest = moduleManifestSchema.parse({ name: 'transport', entry: 'index.ts', tests: ['test.ts'], effects: [], uses: ['notify.channel', 'notify.approval-decision', 'module-callback.mount'], tools: [{
+    const transportManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: 'transport', entry: 'index.ts', tests: ['test.ts'], effects: [], uses: ['notify.channel', 'notify.approval-decision', 'module-callback.mount'], tools: [{
       name: 'deliver', description: 'Fixture delivery', visibility: ['modules'], parameters: {
         type: 'object', required: ['key', 'title', 'body'], properties: {
           ...Object.fromEntries(['key', 'title', 'body', 'format', 'link', 'recipient', 'approval', 'binding'].map(key => [key, { type: 'string' }])), scoped: { type: 'boolean' },
@@ -125,7 +125,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     expect((await decide('latest-account')).output).toEqual({ status: 'forbidden' });
     expect((await decide('replacement-account')).output).toEqual({ status: 'forbidden' });
     const chat = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: 'chat', status: 'active' } });
-    const chatManifest = moduleManifestSchema.parse({ name: 'chat', entry: 'index.ts', tests: ['test.ts'], effects: [], keepAlive: true, uses: ['notify.routing'] });
+    const chatManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: 'chat', entry: 'index.ts', tests: ['test.ts'], effects: [], keepAlive: true, uses: ['notify.routing'] });
     const chatHash = await installTestModuleVersion(f.ports, chat, chatManifest, 'notify-retry-chat');
     const principal = { workspaceId: f.workspaceId, ownerId: 'owner', caller: { kind: 'module' as const, moduleId: chat.id, hash: chatHash } };
     const { contextId } = await admitContextPrimitive(f.ports, principal, 'context', { requestKey: 'notify-retry-chat' }) as { contextId: string };

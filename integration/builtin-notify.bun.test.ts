@@ -16,7 +16,7 @@ import { registerModuleCallbacks } from "../../Chrona/packages/kernel/src/module
 import { registerSystemModules } from "../../Chrona/packages/kernel/src/system/system-modules";
 import type { StewardPorts } from "../../Chrona/packages/kernel/src/ports";
 
-const transportManifest = (name: string) => moduleManifestSchema.parse({ name, entry: "index.ts", keepAlive: true, effects: [], uses: ["notify.channel", "module-callback.mount"], tests: ["test.ts"],
+const transportManifest = (name: string) => moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name, entry: "index.ts", keepAlive: true, effects: [], uses: ["notify.channel", "module-callback.mount"], tests: ["test.ts"],
   tools: [{ name: "deliver", description: "Offline delivery", visibility: ["modules"], parameters: { type: "object", required: ["key", "title", "body"], properties: {
     key: { type: "string" }, title: { type: "string" }, body: { type: "string" }, format: { type: "string", enum: ["text", "markdown"] }, link: { type: "string" }, recipient: { type: "string" }, approval: { type: "string" }, scoped: { type: "boolean" } } },
   output: { type: "object", properties: { outcome: { const: "accepted" }, receiptRef: { type: "string" } }, required: ["outcome", "receiptRef"], additionalProperties: false } },

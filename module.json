@@ -1,4 +1,12 @@
 {
+  "manifestVersion": 1,
+  "version": "0.1.0",
+  "provides": {
+    "delivery": "1.0.0"
+  },
+  "optional": {
+    "mind.memory": "^1.0.0"
+  },
   "name": "notify",
   "description": "Tells the user things: budget (daily cap, quiet hours, digest), channel and recipient choice, delivery through registered channel modules.",
   "entry": "index.ts",
@@ -254,6 +262,7 @@
     },
     {
       "name": "activity",
+      "contract": "delivery",
       "agentTool": false,
       "description": "User-facing activity history from governed audit facts; owns wording, grouping and scan policy.",
       "visibility": [
@@ -348,6 +357,7 @@
     },
     {
       "name": "send",
+      "contract": "delivery",
       "agentTool": false,
       "policy": "ask",
       "description": "Queue a notification for the user. The budget decides now, digest or web; a repeated key is dropped.",
@@ -469,6 +479,7 @@
     },
     {
       "name": "receipt-status",
+      "contract": "delivery",
       "agentTool": false,
       "description": "Read the current delivery status of the caller's notification by its original send key.",
       "visibility": ["modules"],
@@ -494,6 +505,7 @@
     },
     {
       "name": "channel",
+      "contract": "delivery",
       "agentCallable": false,
       "agentTool": false,
       "description": "Register the caller's mounted delivery and optional status callbacks. Channel names belong to the registering module.",
@@ -599,6 +611,7 @@
     },
     {
       "name": "approval-access",
+      "contract": "delivery",
       "agentTool": false,
       "description": "Check whether this exact caller is the user-authorized approval channel.",
       "visibility": ["modules"],
@@ -608,6 +621,7 @@
     },
     {
       "name": "follow-up-access",
+      "contract": "delivery",
       "agentTool": false,
       "description": "Verify the receiving grant and exact route of a queued original-conversation follow-up. Only its channel may query it.",
       "visibility": ["modules"],
@@ -617,6 +631,7 @@
     },
     {
       "name": "follow-up-status",
+      "contract": "delivery",
       "agentTool": false,
       "description": "Read the caller's original conversation notification delivery receipt by its request key.",
       "visibility": ["modules"],
@@ -630,6 +645,7 @@
     },
     {
       "name": "approval-decision",
+      "contract": "delivery",
       "agentCallable": false,
       "agentTool": false,
       "description": "Forward a one-time owner decision from the authorized channel and account to the kernel.",
@@ -639,6 +655,7 @@
     },
     {
       "name": "list",
+      "contract": "delivery",
       "description": "Recent notifications, newest first. Set failedOnly to match the failed count, including uncertain deliveries.",
       "visibility": [
         "kernel",
@@ -790,6 +807,7 @@
     },
     {
       "name": "status",
+      "contract": "delivery",
       "description": "Channel readiness and queue counts.",
       "visibility": [
         "kernel",
@@ -839,6 +857,7 @@
     },
     {
       "name": "feedback",
+      "contract": "delivery",
       "agentTool": false,
       "description": "The user's feedback on a notification.",
       "visibility": [
@@ -989,6 +1008,7 @@
     },
     {
       "name": "retry",
+      "contract": "delivery",
       "agentTool": false,
       "description": "Queue a failed notification again.",
       "visibility": [
