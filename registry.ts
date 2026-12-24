@@ -1,7 +1,5 @@
 export type ModuleIdentity = { id: string; name: string; status: string; activeHash: string | null };
-export type Callback = { target: string | { moduleId: string; tool: string }; 
-  label?: string; moduleId?: string; hash?: string; inputSchema: Record<string, unknown>; outputSchema?: unknown };
-export type Directory = { modules: ModuleIdentity[]; tools: Callback[] };
+export type Mount = { moduleId: string; hash: string; tool: string; input: Record<string, unknown>; output: unknown; readOnly: boolean };
 
 type OutcomeSchema = { type?: unknown; anyOf?: OutcomeSchema[]; properties?: Partial<Record<string, { type?: unknown; const?: unknown }>>; required?: string[] };
 function deliveryContract(value: unknown) {
@@ -28,14 +26,11 @@ function receiptType(type: unknown) {
 }
 
 /** This is the fixed delivery protocol, not a general JSON Schema interpreter. */
-export function callbackReady(directory: Directory, id: string, name: string, tool: string) {
-  const owner = directory.modules.find(module => module.id === id && module.name === name);
-  if (owner?.status !== "active" || !owner.activeHash) return false;
-  const reference = directory.tools.find(candidate => (candidate.label ?? (typeof candidate.target === "string" ? candidate.target : "")) === `${name}.${tool}` && candidate.moduleId === id);
-  if (!reference || !deliveryContract(reference.outputSchema)) return false;
-  return deliveryInput(reference.inputSchema);
+export function callbackReady(mount: Mount, caller: { moduleId: string; hash: string }, tool: unknown) {
+  return !!caller.hash && mount.moduleId === caller.moduleId && mount.hash === caller.hash && mount.tool === tool
+    && deliveryContract(mount.output) && deliveryInput(mount.input);
 }
-function deliveryInput(schema: Callback["inputSchema"]) {
+function deliveryInput(schema: Mount["input"]) {
   const properties = schema.properties as Partial<Record<string, { type?: unknown; enum?: unknown[] }>> | undefined;
   const fields = ["key", "title", "body", "format", "link", "recipient", "approval", "scoped"];
   return schema.type === "object" && ["key", "title", "body"].every(key => properties?.[key]?.type === "string")

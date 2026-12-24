@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { callbackReady, type Callback } from "./registry";
+import { callbackReady, type Mount } from "./registry";
 import { testDirectory } from "./test-directory";
 
 const output = { type: "object", required: ["outcome", "receiptRef"], properties: { outcome: { const: "accepted" }, receiptRef: { type: ["string", "null"] } } };
 const input = { type: "object", properties: { key: { type: "string" }, title: { type: "string" }, body: { type: "string" } }, required: ["key", "title", "body"] };
-function ready(inputSchema: Callback["inputSchema"], outputSchema: unknown) {
-  return callbackReady({ modules: [{ id: "id", name: "adapter", status: "active", activeHash: "code" }], tools: [{ target: "adapter.deliver", moduleId: "id", inputSchema, outputSchema }] }, "id", "adapter", "deliver");
+function ready(inputSchema: Mount["input"], outputSchema: unknown) {
+  const owner = { moduleId: "id", hash: "code" };
+  return callbackReady({ ...owner, tool: "deliver", input: inputSchema, output: outputSchema, readOnly: false }, owner, "deliver");
 }
 test("delivery schema guards retain missing property rejection", () => {
   expect(ready(input, output)).toBe(true);
@@ -16,27 +17,14 @@ test("delivery schema guards retain missing property rejection", () => {
   expect(ready(input, { ...output, properties: { outcome: { const: "rejected" }, error: { type: "string" } }, required: ["outcome", "retryable", "error"] })).toBe(false);
 });
 
-test("delivery readiness requires the active owner and its own published callback", () => {
-  const directory = testDirectory("adapter", "id");
-  const owner = directory.modules[0]!;
-  const tool = directory.tools[0]!;
-  const check = () => callbackReady(directory, "id", "adapter", "deliver");
-  expect(check()).toBe(true);
-  expect(callbackReady(directory, "other", "adapter", "deliver")).toBe(false);
-  expect(callbackReady(directory, "id", "wrong-name", "deliver")).toBe(false);
-  expect(callbackReady(directory, "id", "adapter", "wrong-tool")).toBe(false);
-  owner.status = "paused";
-  expect(check()).toBe(false);
-  owner.status = "active";
-  owner.activeHash = null;
-  expect(check()).toBe(false);
-  owner.activeHash = "restored";
-  tool.target = { moduleId: "id", tool: "deliver" };
-  expect(check()).toBe(false);
-  tool.label = "adapter.deliver";
-  expect(check()).toBe(true);
-  tool.moduleId = "other";
-  expect(check()).toBe(false);
+test("[NOTIFY-024] delivery requires the registering module's own mounted tool and version", () => {
+  const owner = { moduleId: "id", hash: "code" };
+  const mount = { ...owner, tool: "deliver", input, output, readOnly: false };
+  expect(callbackReady(mount, owner, "deliver")).toBe(true);
+  expect(callbackReady(mount, { ...owner, moduleId: "other" }, "deliver")).toBe(false);
+  expect(callbackReady(mount, { ...owner, hash: "old" }, "deliver")).toBe(false);
+  expect(callbackReady(mount, owner, "wrong-tool")).toBe(false);
+  expect(ready({ ...input, description: "Updated documentation" }, { ...output, description: "Updated" })).toBe(true);
 });
 
 test("delivery readiness accepts the fixed outcome variants and rejects malformed ones", () => {
@@ -51,7 +39,7 @@ test("delivery readiness accepts the fixed outcome variants and rejects malforme
 });
 
 test("delivery input must accept both formats and the optional notification fields", () => {
-  const schema = testDirectory().tools[0]!.inputSchema;
+  const schema = testDirectory().delivery.input;
   const properties = schema.properties as Record<string, { type: string }>;
   expect(ready({ ...schema, additionalProperties: false }, output)).toBe(true);
   for (const inputSchema of [

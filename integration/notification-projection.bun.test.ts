@@ -12,8 +12,8 @@ async function fixture() {
   const dir = await mkdtemp("/tmp/chrona-notification-projection-"), store = openStore(dir);
   cleanups.push(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
   const directory = testDirectory("transport");
-  const notify = createNotify({ store, publicUrl: null, listModules: async () => directory.modules, describeTools: async () => directory.tools,
-    call: async () => { throw new Error("Projection must not deliver notifications"); },
+  const notify = createNotify({ store, publicUrl: null, listModules: async () => directory.modules,
+    enqueue: async () => { throw new Error("Projection must not deliver notifications"); },
     status: async () => { throw new Error("Projection must not poll delivery receipts"); } });
   await notify.refresh();
   return { store, notify };
@@ -22,11 +22,11 @@ async function fixture() {
 test("Notify owns bounded channel registration independently of conversation channels", async () => {
   const { store, notify } = await fixture();
   for (const channel of ["chrona_qqbot", "new-channel", "a".repeat(120)]) {
-    expect(notify.handle("channel", { channel, tool: "deliver", ready: true, at: at.toISOString() }, caller, at)).toEqual({ ready: true });
-    expect(JSON.parse(store.get(`channel:${channel}`)!)).toMatchObject({ moduleId: caller.moduleId, module: caller.module, tool: "deliver", ready: true });
+    expect(notify.handle("channel", { channel, tool: "deliver", callbackId: "transport-mounted", ready: true, at: at.toISOString() }, caller, at)).toEqual({ ready: true });
+    expect(JSON.parse(store.get(`channel:${channel}`)!)).toMatchObject({ moduleId: caller.moduleId, module: caller.module, tool: "deliver", callbackId: "transport-mounted", ready: true });
   }
   for (const channel of [null, "", "a".repeat(121), 42, undefined, "in_app", "bad channel"]) {
-    expect(notify.handle("channel", { channel, tool: "deliver", ready: true, at: at.toISOString() }, caller, at)).toMatchObject({ error: "invalid" });
+    expect(notify.handle("channel", { channel, tool: "deliver", callbackId: "transport-mounted", ready: true, at: at.toISOString() }, caller, at)).toMatchObject({ error: "invalid" });
   }
 });
 

@@ -27,12 +27,12 @@ async function fixture() {
   let deliver: ((args: Record<string, unknown>) => DeliveryOutcome) | undefined;
   let onDelivery: ((args: Record<string, unknown>) => Promise<void>) | null = null;
   const directory = testDirectory("transport");
-  const ports = { store, publicUrl: null, listModules: async () => directory.modules, describeTools: async () => directory.tools,
-    call: async (_target: string, args: Record<string, unknown>, options?: { key?: string }) => {
+  const ports = { store, publicUrl: null, listModules: async () => directory.modules,
+    enqueue: async (_callbackId: string, args: Record<string, unknown>, key: string) => {
       calls.push(args);
       if (onDelivery) await onDelivery(args);
       if (pendingDigest && String(args.key).startsWith("digest:")) return { callId: `delivery-${calls.length}`, status: "running" };
-      const output = deliver ? deliver({ ...args, requestKey: options?.key })
+      const output = deliver ? deliver({ ...args, requestKey: key })
         : rejectDigest && String(args.key).startsWith("digest:")
           ? { outcome: "rejected", retryable: true, error: "temporarily unavailable" }
           : { outcome: "accepted", receiptRef: `receipt-${calls.length}` };
@@ -40,7 +40,7 @@ async function fixture() {
     }, status: async (callId: string) => { statuses.push(callId); return { callId, status: "unknown", error: "receipt unknown" }; } };
   const create = () => createNotify(ports), notify = create();
   await notify.refresh();
-  expect(notify.handle("channel", { channel: "transport", tool: "deliver", ready: true, at: morning.toISOString() }, transport, morning)).toEqual({ ready: true });
+  expect(notify.handle("channel", { channel: "transport", tool: "deliver", callbackId: "transport-mounted", ready: true, at: morning.toISOString() }, transport, morning)).toEqual({ ready: true });
   const sender = { kind: 'owner', via: null } as const;
   const { channels } = notify.handle('routing', {}, sender, morning) as { channels: { receiveRevision: string }[] };
   notify.handle('routing', { receiveChannel: 'transport', allowReceiving: true, receiveRevision: channels[0]!.receiveRevision }, sender, morning);

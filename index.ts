@@ -3,13 +3,12 @@ import { storage } from "chrona/storage";
 import { openStore } from "./store";
 import { createNotify, type Caller, type CallResult } from "./notify";
 import { activityView } from "./activity";
-import { callbackReady } from "./registry";
+import { callbackReady, type Mount } from "./registry";
 import { tickNotify } from "./facts";
 
 const store = openStore(storage.resource("notifications", "sqlite")());
 const notify = createNotify({ store, publicUrl: process.env.CHRONA_PUBLIC_URL ?? null,
-  mounted: true,
-  call: (_target, args, { callbackId, key }) => applicationCall("module-callback.enqueue", { callbackId, args, key }), status: callId => chrona.callStatus(callId),
+  enqueue: (callbackId, args, key) => applicationCall("module-callback.enqueue", { callbackId, args, key }), status: callId => chrona.callStatus(callId),
   requestChannelAccess: (key, channel) => chrona.call('approvals.request', {
     title: `允许 ${channel.module} 接收通知并处理审批`,
     detail: `允许当前绑定（${channel.binding?.slice(0, 12)}）接收 Chrona 通知，并从该账号逐项批准或拒绝 Chrona 审批。`,
@@ -24,7 +23,7 @@ const notify = createNotify({ store, publicUrl: process.env.CHRONA_PUBLIC_URL ??
     return result?.allowed === true;
   },
   listModules: () => readItems(applicationCall, "modules.list", {}),
-  describeTools: async () => [] });
+});
 
 
 // Deliveries run beside events; one pass at a time.
@@ -32,15 +31,11 @@ let busy = false, again = false;
 async function tick() {
   if (busy) { again = true; return; }
   busy = true;
-  const pass = async () => {
-    again = false;
-    const now = new Date();
-    await tickNotify(store, notify, (target, args) => applicationCall(target, args), now);
-    return again;
-  };
   try {
-    let rerun = await pass();
-    while (rerun) rerun = await pass();
+    do {
+      again = false;
+      await tickNotify(store, notify, (target, args) => applicationCall(target, args), new Date());
+    } while (again);
   } catch (error) { console.error(JSON.stringify({ component: "notify", event: "tick_failed", error: String(error).slice(0, 500) })); }
   finally { busy = false; }
 }
@@ -58,17 +53,12 @@ on("tool", async (event: { id: string; args: Record<string, unknown>; caller?: C
   const now = new Date(event.now);
   if (event.id === 'channel' && caller.kind === 'module') {
     try {
-      type Mount = { moduleId: string; hash: string; tool: string; input: Record<string, unknown>; output: unknown; readOnly: boolean };
       const describe = (callbackId: unknown) => applicationCall<Mount>('module-callback.describe', { callbackId });
       const delivery = await describe(event.args.callbackId);
-      const metadata = { id: caller.moduleId, name: caller.module, activeHash: caller.hash, status: 'active' };
-      const own = (mount: Mount) => mount.moduleId === caller.moduleId && mount.hash === caller.hash;
-      if (!own(delivery) || delivery.tool !== event.args.tool || !callbackReady({ modules: [metadata], tools: [{
-        target: `${caller.module}.${delivery.tool}`, moduleId: delivery.moduleId, inputSchema: delivery.input, outputSchema: delivery.output,
-      }] }, caller.moduleId, caller.module, delivery.tool)) throw new ModelError('forbidden', 'Expected the registering application’s mounted delivery callback');
+      if (!callbackReady(delivery, caller, event.args.tool)) throw new ModelError('forbidden', 'Expected the registering application’s mounted delivery callback');
       if (event.args.statusCallbackId !== undefined) {
         const status = await describe(event.args.statusCallbackId);
-        if (!own(status) || !status.readOnly || status.tool === delivery.tool) throw new ModelError('forbidden', 'Expected the registering application’s mounted status callback');
+        if (status.moduleId !== caller.moduleId || status.hash !== caller.hash || !status.readOnly || status.tool === delivery.tool) throw new ModelError('forbidden', 'Expected the registering application’s mounted status callback');
       } else if (event.args.followUpCapable === true) throw new ModelError('invalid', 'Follow-up requires a mounted status callback');
     } catch (error) {
       console.error(JSON.stringify({ component: 'notify', event: 'registration_callback_invalid', moduleId: caller.moduleId, error: String(error) }));

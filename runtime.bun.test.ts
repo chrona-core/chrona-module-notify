@@ -44,8 +44,7 @@ test.each([
   let directoryCalls = 0;
   const notify = createNotify({ store, publicUrl: null,
     listModules: async () => { directoryCalls++; throw new Error("Directory unavailable"); },
-    describeTools: async () => { throw new Error("Directory unavailable"); },
-    call: async () => { throw new Error("Counts must not dispatch"); },
+    enqueue: async () => { throw new Error("Counts must not dispatch"); },
     status: async () => { throw new Error("Counts must not check delivery receipts"); },
   });
   try {
@@ -67,7 +66,7 @@ test.each([
 test("[NOTIFY-022] receipt-status reads current delivery status only for the sending module", async () => {
   const dir = await mkdtemp(join(tmpdir(), "notify-receipt-status-")), store = openStore(dir);
   const unexpected = () => { throw new Error("Receipt status must not call the host"); };
-  const notify = createNotify({ store, publicUrl: null, listModules: unexpected, describeTools: unexpected, call: unexpected, status: unexpected });
+  const notify = createNotify({ store, publicUrl: null, listModules: unexpected, enqueue: unexpected, status: unexpected });
   const key = "same-key";
   const args = { key, level: "web", title: "Notice", body: "Body" };
   const other: Caller = { ...owner, moduleId: "other-id" };
@@ -126,7 +125,7 @@ test("[NOTIFY-002] generic settings offer eligible channels and preserve the sav
   const dir = await mkdtemp("/tmp/notify-settings-contract-"), store = openStore(dir);
   const directory = testDirectory("transport");
   const notify = createNotify({ store, publicUrl: null, listModules: async () => directory.modules,
-    describeTools: async () => directory.tools, call: async () => { throw new Error("Unexpected dispatch"); },
+    enqueue: async () => { throw new Error("Unexpected dispatch"); },
     status: async () => { throw new Error("Unexpected receipt lookup"); },
   });
   const user = { kind: "owner", via: null } as const;
@@ -135,7 +134,7 @@ test("[NOTIFY-002] generic settings offer eligible channels and preserve the sav
   const write = (values: unknown) => settings({ action: "write", values });
   const route = (args: Record<string, unknown>) => notify.handle("routing", args, user, at);
   const channel = (ready: boolean) => notify.handle("channel", {
-    channel: "transport", binding: "fixture", tool: "deliver", ready, approvalCapable: true, at: at.toISOString(),
+    channel: "transport", binding: "fixture", tool: "deliver", callbackId: "transport-mounted", ready, approvalCapable: true, at: at.toISOString(),
   }, owner, at);
   try {
     await notify.refresh();
@@ -168,7 +167,7 @@ test('a recovered channel access receipt authorizes approvals independently of o
   const requests: string[] = [];
   let approved = false;
   const deliveries: Record<string, unknown>[] = [];
-  const ports = { store, publicUrl: null, listModules: async () => directory.modules, describeTools: async () => directory.tools,
+  const ports = { store, publicUrl: null, listModules: async () => directory.modules,
     requestChannelAccess: async (key: string) => {
       requests.push(key);
       if (requests.length === 1) throw Error('Enqueue response lost');
@@ -177,7 +176,7 @@ test('a recovered channel access receipt authorizes approvals independently of o
     status: async (callId: string) => approved
       ? { callId, status: 'succeeded', output: { decision: 'approved' } }
       : { callId, status: 'waiting', output: { approval: 'original-approval' } },
-    call: async (_target: string, args: Record<string, unknown>) => {
+    enqueue: async (_callbackId: string, args: Record<string, unknown>) => {
       deliveries.push(args);
       return { callId: 'delivery', status: 'succeeded', output: { outcome: 'accepted', receiptRef: 'receipt' } };
     },
@@ -186,7 +185,7 @@ test('a recovered channel access receipt authorizes approvals independently of o
     let notify = createNotify(ports);
     await notify.refresh();
     const channel = { channel: 'transport', binding: 'bound-account' };
-    notify.handle('channel', { ...channel, tool: 'deliver', ready: true, at: at.toISOString(), approvalCapable: true, requestAccess: true }, owner, at);
+    notify.handle('channel', { ...channel, tool: 'deliver', callbackId: 'transport-mounted', ready: true, at: at.toISOString(), approvalCapable: true, requestAccess: true }, owner, at);
     await notify.tick(at);
     expect(notify.handle('approval-access', channel, owner, at)).toEqual({ allowed: false });
     notify = createNotify(ports);
@@ -222,8 +221,7 @@ test("[NOTIFY-015] ambiguous or missing approval references and a revoked channe
     try {
       module = await startNotify({ stubs: {
         "modules.list": () => ({ items: directory.modules, nextCursor: null }),
-        "module-callback.describe": () => ({ moduleId: owner.moduleId, hash: owner.hash, tool: "deliver",
-          input: directory.tools[0]!.inputSchema, output: directory.tools[0]!.outputSchema, readOnly: false }),
+        "module-callback.describe": () => ({ moduleId: owner.moduleId, hash: owner.hash, ...directory.delivery }),
         "activity.facts": () => ({ revision: "test", facts: [] }),
         "activity.withdrawals": () => ({ withdrawn: [] }),
         "approvals.list": args => {
@@ -267,19 +265,19 @@ test.each(['per-channel', 'global'])('preserves %s approval access across channe
   const module = directory.modules[0]!;
   directory.modules.push({ id: 'notify-id', name: 'notify', status: 'active', activeHash: 'notify-hash' });
   const requests: string[] = [];
-  const notify = createNotify({ store, publicUrl: null, listModules: async () => directory.modules, describeTools: async () => directory.tools,
+  const notify = createNotify({ store, publicUrl: null, listModules: async () => directory.modules,
     requestChannelAccess: async key => {
       requests.push(key);
       return { callId: 'access', status: 'succeeded', output: { decision: 'approved' } };
     },
-    call: async () => { throw new Error('Unexpected delivery'); },
+    enqueue: async () => { throw new Error('Unexpected delivery'); },
     status: async () => { throw new Error('Unexpected receipt lookup'); },
   });
   const channel = { channel: 'transport', binding: 'bound-account' };
   const user = { kind: 'owner', via: null } as const;
   const routing = () => notify.handle('routing', {}, user, at) as { approvalsAllowed: boolean; channels: { receiveRevision: string }[] };
   const register = (caller: Caller, binding = channel.binding) =>
-    notify.handle('channel', { ...channel, binding, tool: 'deliver', ready: true, at: at.toISOString(), approvalCapable: true, requestAccess: true }, caller, at);
+    notify.handle('channel', { ...channel, binding, tool: 'deliver', callbackId: 'transport-mounted', ready: true, at: at.toISOString(), approvalCapable: true, requestAccess: true }, caller, at);
   const access = (caller: Caller, binding = channel.binding) => notify.handle('approval-access', { ...channel, binding }, caller, at);
   try {
     await notify.refresh();
@@ -320,11 +318,11 @@ test.each(['per-channel', 'global'])('preserves %s approval access across channe
 
 test("channel registration is owned, idempotent and calls only the registering module; without a ready channel notifications go to the web", async () => {
   const dir = await mkdtemp("/tmp/chrona-notify-channels-"), store = openStore(dir);
-  const calls: { target: string; args: Record<string, unknown> }[] = [];
+  const calls: { callbackId: string; args: Record<string, unknown> }[] = [];
   const directory = testDirectory("transport");
   let failOnce = false;
-  const ports = { store, publicUrl: null, listModules: async () => directory.modules, describeTools: async () => directory.tools, call: async (target: string, args: Record<string, unknown>) => {
-    calls.push({ target, args });
+  const ports = { store, publicUrl: null, listModules: async () => directory.modules, enqueue: async (callbackId: string, args: Record<string, unknown>) => {
+    calls.push({ callbackId, args });
     const output = failOnce ? { outcome: 'rejected', retryable: true, error: 'temporary' } : { outcome: 'accepted', receiptRef: 'receipt' };
     failOnce = false;
     return { callId: `c${calls.length}`, status: 'succeeded', output };
@@ -332,7 +330,7 @@ test("channel registration is owned, idempotent and calls only the registering m
   let notify = createNotify(ports);
   await notify.refresh();
   const handle = (tool: string, args: Record<string, unknown>, caller: Caller = kernel) => notify.handle(tool, args, caller, at);
-  const registration = { channel: "chrona_qqbot", tool: "deliver", ready: true, at: at.toISOString(), approvalCapable: true, binding: "bound-owner" };
+  const registration = { channel: "chrona_qqbot", tool: "deliver", callbackId: "transport-mounted", ready: true, at: at.toISOString(), approvalCapable: true, binding: "bound-owner" };
   try {
     // An old readiness-only record is not a registration: the web takes it until the channel registers.
     store.set("channel:chrona_qqbot", JSON.stringify({ ready: true, at: at.getTime() }));
@@ -366,7 +364,7 @@ test("channel registration is owned, idempotent and calls only the registering m
     handle("import", { rows: JSON.stringify([{ id: "legacy", idempotencyKey: "old", title: "Old", level: "now", status: "queued", channel: "chrona_qqbot", createdAt: at.toISOString() }]) });
     notify = createNotify(ports);
     await notify.tick(at);
-    expect(calls.map(call => call.target)).toEqual(["transport.deliver"]);
+    expect(calls.map(call => call.callbackId)).toEqual(["transport-mounted"]);
     expect(store.byKey("old")).toMatchObject({ status: "sent", channel: "chrona_qqbot", attempts: 1 });
     expect(handle("status", {})).toMatchObject({ chat: { channel: "chrona_qqbot", bound: true } });
     handle("channel", { ...registration, ready: false }, owner);

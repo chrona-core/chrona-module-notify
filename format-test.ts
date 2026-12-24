@@ -15,13 +15,13 @@ const kernel = { kind: "kernel" } as const;
 const channelOwner = { kind: "module", module: "qq", moduleId: "qq-id", hash: "h" } as const;
 const noon = new Date("2026-10-21T04:00:00Z"); // 12:00 Shanghai
 const nextDay = new Date("2026-10-22T04:00:00Z");
-type Call = { target: string; args: Record<string, unknown>; options: { key: string; mode: string; reply: boolean }; callId: string };
+type Call = { callbackId: string; args: Record<string, unknown>; key: string; callId: string };
 function harness(store: Store) {
   const calls: Call[] = [];
   const directory = testDirectory();
-  const notify = createNotify({ store, publicUrl: "https://chrona.example", listModules: async () => directory.modules, describeTools: async () => directory.tools, call: async (target, args, options) => {
+  const notify = createNotify({ store, publicUrl: "https://chrona.example", listModules: async () => directory.modules, enqueue: async (callbackId, args, key) => {
     const callId = `call-${calls.length + 1}`;
-    calls.push({ target, args, options, callId }); return { callId, status: "queued" };
+    calls.push({ callbackId, args, key, callId }); return { callId, status: "queued" };
   }, status: async callId => ({ callId, status: "queued" }) });
   const handle = (tool: string, args: Record<string, unknown>, at = noon) => notify.handle(tool, args, tool === "channel" ? channelOwner : kernel, at) as any;
   return { notify, handle, calls };
@@ -30,7 +30,7 @@ async function fresh(name: string) { const dir = join(root, name); await mkdir(d
 const message = (key: string, extra = {}) => ({ key, level: "now", title: "Trending", body: "## Repos\n- [repo](https://github.com/a/b)", ...extra });
 const ready = async (h: ReturnType<typeof harness>) => {
   await h.notify.refresh();
-  const result = h.handle("channel", { channel: "chrona_qqbot", tool: "deliver", ready: true, at: noon.toISOString() });
+  const result = h.handle("channel", { channel: "chrona_qqbot", tool: "deliver", callbackId: "qq-mounted", ready: true, at: noon.toISOString() });
   const owner = { kind: 'owner', via: null } as const;
   const { channels } = h.notify.handle('routing', {}, owner, noon) as { channels: { receiveRevision: string }[] };
   h.notify.handle('routing', { receiveChannel: 'chrona_qqbot', allowReceiving: true, receiveRevision: channels[0]!.receiveRevision }, owner, noon);
@@ -53,10 +53,9 @@ try {
     await h.notify.tick(noon);
     assert.equal(h.calls.length, 2);
     const md = h.calls.find(c => c.args.key === "md")!, plain = h.calls.find(c => c.args.key === "plain")!;
-    assert.equal(md.target, "qq.deliver"); assert.equal(md.args.format, "markdown"); assert.equal(plain.args.format, "text");
+    assert.equal(md.callbackId, "qq-mounted"); assert.equal(md.args.format, "markdown"); assert.equal(plain.args.format, "text");
     assert.equal(md.args.body, message("md").body);
-    assert.equal(md.options.mode, "async"); assert.equal(md.options.reply, true);
-    assert.notEqual(md.options.key, plain.options.key);
+    assert.notEqual(md.key, plain.key);
     assert.equal(h.handle("send", message("md", { format: "text", body: "changed" })).duplicate, true);
     assert.equal(store.byKey("md")!.format, "markdown");
     h.notify.result({ callId: md.callId, status: "succeeded", output: { outcome: "rejected", retryable: true, error: "rate limit" } }, noon);
@@ -64,7 +63,7 @@ try {
     const retryAt = new Date(noon.getTime() + 60_000);
     await h.notify.tick(retryAt);
     const retry = h.calls[2]!;
-    assert.equal(retry.args.format, "markdown"); assert.notEqual(retry.options.key, md.options.key);
+    assert.equal(retry.args.format, "markdown"); assert.notEqual(retry.key, md.key);
     // Stale/duplicate completion cannot settle a newer attempt.
     h.notify.result({ callId: md.callId, status: "succeeded", output: { outcome: "accepted", receiptRef: "stale" } }, retryAt);
     assert.equal(store.byKey("md")!.status, "sending");
@@ -164,10 +163,10 @@ try {
   // Crash before call-id persistence: recovery reuses the exact call key and preserves format.
   const recoveryDir = await fresh("recovery"); store = openStore(recoveryDir); h = harness(store); await ready(h);
   const recovery = h.handle("send", message("recover", { format: "markdown" }));
-  await h.notify.tick(noon); const originalKey = h.calls[0]!.options.key;
+  await h.notify.tick(noon); const originalKey = h.calls[0]!.key;
   store.update(recovery.id, { call_id: null }); store.close();
   store = openStore(recoveryDir); h = harness(store);
-  try { await h.notify.tick(new Date(noon.getTime() + 61_000)); assert.equal(h.calls[0]!.options.key, originalKey); assert.equal(h.calls[0]!.args.format, "markdown"); }
+  try { await h.notify.tick(new Date(noon.getTime() + 61_000)); assert.equal(h.calls[0]!.key, originalKey); assert.equal(h.calls[0]!.args.format, "markdown"); }
   finally { store.close(); }
 
   // SDK integration, fake kernel only: declaration + tool validation + persisted restart + async result.
@@ -176,13 +175,12 @@ try {
   let mod: Awaited<ReturnType<typeof startModule>> | undefined;
   try {
     const directory = testDirectory();
-    const delivery = directory.tools[0]!;
     const callId = "sdk-delivery";
     const deliveries: { key: string; args: Record<string, unknown> }[] = [];
     const start = () => startModule("index.ts", { stubs: {
       "modules.list": () => ({ items: directory.modules, nextCursor: null }),
       "module-callback.describe": () => ({ moduleId: channelOwner.moduleId, hash: channelOwner.hash,
-        tool: "deliver", input: delivery.inputSchema, output: delivery.outputSchema, readOnly: false }),
+        ...directory.delivery }),
       "module-callback.enqueue": ({ callbackId, key, args }) => {
         assert.equal(callbackId, "sdk-mounted-delivery");
         deliveries.push({ key: String(key), args: args as Record<string, unknown> });

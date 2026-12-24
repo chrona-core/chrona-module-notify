@@ -136,7 +136,7 @@ test("same-instance keys reserve the proactive budget once and send each admitte
   }), { numRuns: 35 });
 });
 
-test.each(["disabled", "paused", "missing callback"])("a %s channel falls back to Web without another local delivery", async cause => {
+test.each(["disabled", "paused", "replaced version"])("a %s channel falls back to Web without another local delivery", async cause => {
   const fixture = await notifyDeliveryFixture(at);
   try {
     fixture.send("baseline", at, { responds: true });
@@ -148,7 +148,7 @@ test.each(["disabled", "paused", "missing callback"])("a %s channel falls back t
     } else if (cause === "paused") {
       fixture.directory.modules[0]!.status = "paused";
     } else {
-      fixture.directory.tools.length = 0;
+      fixture.directory.modules[0]!.activeHash = "replacement";
       await fixture.notify.refresh();
     }
     await fixture.notify.tick(at);
@@ -165,7 +165,7 @@ test("unknown delivery rereads the same key after restart and requires an explic
     fixture.held.add("original");
     const first = fixture.send("original", at, { responds: true }) as { id: string };
     await fixture.notify.tick(at);
-    expect(fixture.received).toMatchObject([{ key: "original", target: "transport.deliver", attemptKey: `deliver:${first.id}:1` }]);
+    expect(fixture.received).toMatchObject([{ key: "original", callbackId: "transport-mounted", attemptKey: `deliver:${first.id}:1` }]);
     const originalReceipt = fixture.receipts.get("original")!;
     fixture.restart();
     await fixture.notify.tick(beforePoll);

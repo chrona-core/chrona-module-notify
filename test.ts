@@ -52,9 +52,12 @@ try {
   module = await startModule("index.ts", { stubs: { "modules.list": listModules, "activity.records": activityRecords, "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }),
     "mind.follow-up-authorized": () => ({ allowed: true }),
     "module-callback.describe": ({ callbackId }) => {
-      const delivery = directory.tools[0]!;
       const binding = { moduleId: directory.modules[0]!.id, hash: directory.modules[0]!.activeHash };
-      if (callbackId === "delivery") return { ...binding, tool: "deliver", input: delivery.inputSchema, output: delivery.outputSchema, readOnly: false };
+      const delivery = { ...binding, ...directory.delivery };
+      if (callbackId === "delivery") return delivery;
+      if (callbackId === "bad-input") return { ...delivery, input: {} };
+      if (callbackId === "bad-output") return { ...delivery, output: {} };
+      if (callbackId === "old-version") return { ...delivery, hash: "old" };
       if (callbackId === "status") return { ...binding, tool: "follow-up-status", readOnly: true };
       throw Error("Callback unavailable");
     },
@@ -142,6 +145,10 @@ try {
   // Once qq reports ready, a send queues its mounted delivery callback, and its result settles the receipt.
   const qq = { kind: "module", module: "qq", moduleId: "qq-id", hash: "h" };
   assert.equal((await tool("channel", { channel: "other", tool: "missing", ready: true, at: now() }, qq)).result.result.error, "forbidden");
+  for (const callbackId of ["bad-input", "bad-output", "old-version"]) {
+    const registration = { channel: "chrona_qqbot", tool: "deliver", callbackId, ready: true, at: now() };
+    assert.equal((await tool("channel", registration, qq)).result.result.error, "forbidden");
+  }
   assert.deepEqual((await tool("channel", { channel: "chrona_qqbot", tool: "deliver", callbackId: "delivery", ready: true, at: now() }, qq)).result.result, { ready: true });
   const owner = { kind: 'owner', via: null };
   const { channels } = (await tool('routing', {}, owner)).result.result;

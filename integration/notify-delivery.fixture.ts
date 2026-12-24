@@ -11,7 +11,7 @@ const transport: Caller = { kind: "module", module: channel, moduleId: "transpor
 const owner: Caller = { kind: "owner", via: null };
 const kernel: Caller = { kind: "kernel" };
 
-type Delivery = { key: string; title: string; target: string; attemptKey: string; approval?: string };
+type Delivery = { key: string; title: string; callbackId: string; attemptKey: string; approval?: string };
 type Routing = {
   primary: string;
   approvalRevision: string | null;
@@ -41,9 +41,8 @@ export async function notifyDeliveryFixture(now: Date, publicUrl: string | null 
   const create = () => createNotify({
     store, publicUrl,
     listModules: async () => directory.modules,
-    describeTools: async () => directory.tools,
-    async call(target, args, options) {
-      const response = await fetch(server.url, { method: "POST", body: JSON.stringify({ ...args, target, attemptKey: options.key }) });
+    async enqueue(callbackId, args, key) {
+      const response = await fetch(server.url, { method: "POST", body: JSON.stringify({ ...args, callbackId, attemptKey: key }) });
       if (!response.ok) throw new Error(`Local receiver returned HTTP ${response.status}`);
       return await response.json() as { callId: string; status: string; output?: unknown };
     },
@@ -64,7 +63,7 @@ export async function notifyDeliveryFixture(now: Date, publicUrl: string | null 
   const allowReceiving = (allowed: boolean) => routing({ receiveChannel: channel, receiveRevision: routing().channels[0]!.receiveRevision, allowReceiving: allowed });
   try {
     await notify.refresh();
-    expect(notify.handle("channel", { channel, tool: "deliver", ready: true, at: now.toISOString(), approvalCapable: true, binding: "local" }, transport, now)).toEqual({ ready: true });
+    expect(notify.handle("channel", { channel, tool: "deliver", callbackId: "transport-mounted", ready: true, at: now.toISOString(), approvalCapable: true, binding: "local" }, transport, now)).toEqual({ ready: true });
     expect(allowReceiving(true).channels[0]).toMatchObject({ name: channel, ready: true, receiving: true });
     const route = routing({ primary: channel });
     expect(route.primary).toBe(channel);

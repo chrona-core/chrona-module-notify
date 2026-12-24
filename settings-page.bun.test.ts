@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { moduleManifestSchema } from "../Chrona/packages/contracts/src/steward";
-import { agentFixture } from "../chrona-module-pi/integration/agent-application.fixtures";
+import { agentContextFixture } from "../Chrona/packages/kernel/src/__testing__/agent-context.fixture";
 import { installTestModuleVersion, selectTestVersion } from "../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
 import { snapshotModuleMaterial, storeVersionMaterial } from "../Chrona/packages/kernel/src/modules/module-artifacts";
 import { callSync, drainCalls, kernelOrigin } from "../Chrona/packages/kernel/src/modules/module-calls";
@@ -27,16 +27,16 @@ test("Notify settings page validates against its real owner tools", () => {
   expect(counts.output).toEqual({ type: "object", properties: { queued: { type: "integer" }, failed: { type: "integer" } }, required: ["queued", "failed"], additionalProperties: false });
 });
 test("routed Web owner reads and saves Notify form, rejects invalid inputs, and retains owner guards", async () => {
-  const f = await agentFixture();
+  const f = await agentContextFixture();
   const owner = { ...kernelOrigin(f.workspaceId), caller: { kind: "owner" as const, via: null } };
   try {
-    const notify = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "notify" } });
+    const notify = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: "notify", status: "paused" } });
     const material = await snapshotModuleMaterial(join(import.meta.dir, "../release"), "notify", { verifyTree: true });
     const hash = await storeVersionMaterial(join(f.ports.dataDir, "platform"), material);
     await f.ports.db.moduleVersion.create({ data: { moduleId: notify.id, hash, manifest: parsed, source: "user", status: "approved", intent: {}, report: {} } });
     await cp(join(import.meta.dir, "../release/notify"), join(f.ports.dataDir, "platform/store", hash), { recursive: true });
     await selectTestVersion(f.ports, notify.id, hash);
-    const web = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "web" } });
+    const web = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: "web", status: "paused" } });
     const adapter = parsed.tools.find(tool => tool.name === "ui-settings")!;
     const routing = parsed.tools.find(tool => tool.name === "routing")!;
     const webManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: "web", entry: "index.ts", tests: ["test.ts"], effects: [], uses: ["notify.ui-settings", "notify.routing", "approvals.resolve"], admin: true, tools: [{ ...adapter, name: "notify-settings" }, { ...routing, name: "notify-routing" }] });

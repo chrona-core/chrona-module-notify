@@ -18,18 +18,18 @@ const caller = (name: string, id = `${name}-id`, hash = "h"): Caller => ({ kind:
 async function fixture() {
   const dir = await mkdtemp("/tmp/notify-lifecycle-"), store = openStore(dir);
   const alpha = testDirectory("alpha"), beta = testDirectory("beta");
-  const directory = { modules: [...alpha.modules, ...beta.modules], tools: [...alpha.tools, ...beta.tools] };
-  const calls: { target: string; key: string; callId: string; expectedTarget: { moduleId: string } }[] = [];
+  const directory = { modules: [...alpha.modules, ...beta.modules] };
+  const calls: { callbackId: string; key: string; callId: string }[] = [];
   let unavailable = false, loseReceipt = false, followUpAllowed = true, authorizationOffline = false;
   const ports = { store, publicUrl: null, listModules: async () => { if (unavailable) throw new Error("directory offline"); return directory.modules; },
-    describeTools: async () => directory.tools, authorizeFollowUp: async () => {
+    authorizeFollowUp: async () => {
       if (authorizationOffline) throw Error('Mind temporarily offline');
       return followUpAllowed;
     },
-    call: async (target: string, _args: Record<string, unknown>, options: { key: string; expectedTarget: { moduleId: string } }) => {
-      const existing = calls.find(call => call.target === target && call.key === options.key);
+    enqueue: async (callbackId: string, _args: Record<string, unknown>, key: string) => {
+      const existing = calls.find(call => call.callbackId === callbackId && call.key === key);
       if (existing) return { callId: existing.callId, status: "queued" };
-      const call = { target, key: options.key, callId: `call-${calls.length}`, expectedTarget: options.expectedTarget }; calls.push(call);
+      const call = { callbackId, key, callId: `call-${calls.length}` }; calls.push(call);
       if (loseReceipt) throw new Error("enqueue response lost");
       return { callId: call.callId, status: "queued" };
     }, status: async (callId: string) => ({ callId, status: "unknown", error: "transport receipt lost" }) };
@@ -41,7 +41,7 @@ async function fixture() {
     revokeFollowUp() { followUpAllowed = false; },
     authorizationOffline() { authorizationOffline = true; },
     unavailable(value: boolean) { unavailable = value; }, loseReceipt() { loseReceipt = true; },
-    register(name: string, channel = name, id = `${name}-id`, hash = "h") { return notify.handle("channel", { channel, tool: "deliver", ready: true, at: at.toISOString() }, caller(name, id, hash), at); },
+    register(name: string, channel = name, id = `${name}-id`, hash = "h") { return notify.handle("channel", { channel, tool: "deliver", callbackId: `${id}-${hash}`, ready: true, at: at.toISOString() }, caller(name, id, hash), at); },
     receiving(name: string, allowReceiving = true) {
       const owner = { kind: 'owner', via: null } as const;
       const { channels } = notify.handle('routing', {}, owner, at) as { channels: { name: string; receiveRevision: string }[] };
@@ -67,15 +67,14 @@ test('follow-up uses only the registered original channel, independent of the pr
     const quiet = new Date('2026-11-05T17:00:00Z');
     const args = { key: 'quiet', level: 'now', session: 'original-session', followUpSource: 'beta-id', followUpHours: 24, title: 'Follow-up', body: 'Question' };
     expect(f.notify.handle('send', args, caller('mind'), quiet)).toMatchObject({ error: 'unavailable', reason: 'quiet-hours' });
-    f.directory.tools.push({ target: 'beta.follow-up-status', moduleId: 'beta-id', inputSchema: {} });
-    const registration = { channel: 'beta', tool: 'deliver', ready: true, followUpCapable: true, binding: 'owner-one', at: at.toISOString() };
+    const registration = { channel: 'beta', tool: 'deliver', callbackId: 'beta-id-h', statusCallbackId: 'beta-status', ready: true, followUpCapable: true, binding: 'owner-one', at: at.toISOString() };
     expect(f.notify.handle('channel', registration, caller('beta'), at)).toEqual({ ready: true });
     expect(send('registered-but-disabled').error).toBe('unavailable');
     f.receiving('beta');
     const first = send('original');
     expect(first.id).toBeString();
     await f.notify.tick(at);
-    expect(f.calls.map(call => call.expectedTarget)).toEqual([{ moduleId: 'beta-id', hash: 'h' }]);
+    expect(f.calls.map(call => call.callbackId)).toEqual(['beta-id-h']);
     expect(f.notify.followUpAccess({ key: 'module:mind-id:original' }, caller('beta'))).toEqual({ allowed: true });
     f.receiving('beta', false);
     expect(f.notify.followUpAccess({ key: 'module:mind-id:original' }, caller('beta'))).toEqual({ allowed: false });
@@ -114,9 +113,8 @@ test('temporarily unavailable follow-up authorization yields the next batch to o
   const f = await fixture();
   try {
     f.directory.modules.push({ name: 'mind', id: 'mind-id', status: 'active', activeHash: 'h' });
-    f.directory.tools.push({ target: 'beta.follow-up-status', moduleId: 'beta-id', inputSchema: {} });
     await f.notify.refresh();
-    f.notify.handle('channel', { channel: 'beta', tool: 'deliver', ready: true, followUpCapable: true, binding: 'owner-one', at: at.toISOString() }, caller('beta'), at);
+    f.notify.handle('channel', { channel: 'beta', tool: 'deliver', callbackId: 'beta-id-h', statusCallbackId: 'beta-status', ready: true, followUpCapable: true, binding: 'owner-one', at: at.toISOString() }, caller('beta'), at);
     f.receiving('beta');
     for (let i = 0; i < 50; i++) {
       const queuedAt = new Date(at.getTime() - Math.floor(i / 5) * 86_400_000);
@@ -146,7 +144,7 @@ test("two external channel owners: repeated registration, pause/resume, deletion
     expect(a.id).not.toBe(b.id);
     expect(f.send("same").duplicate).toBe(true);
     await f.notify.tick(at);
-    expect(f.calls.map(call => call.target)).toEqual(["alpha.deliver", "alpha.deliver"]);
+    expect(f.calls.map(call => call.callbackId)).toEqual(["alpha-id-h", "alpha-id-h"]);
     f.directory.modules[0]!.status = "paused";
     const c = f.send("only-beta"); await f.notify.tick(at);
     expect(f.calls).toHaveLength(2);
@@ -154,7 +152,7 @@ test("two external channel owners: repeated registration, pause/resume, deletion
     expect(f.store.byId(c.id)).toMatchObject({ status: 'sent', channel: 'in_app' });
     f.directory.modules[0]!.status = "active";
     f.send("alpha-resumed"); await f.notify.tick(at);
-    expect(f.calls.at(-1)!.target).toBe("alpha.deliver");
+    expect(f.calls.at(-1)!.callbackId).toBe("alpha-id-h");
     f.unavailable(true); const count = f.calls.length;
     f.send("while-directory-down");
     await expect(f.notify.tick(at)).rejects.toThrow("directory offline");
@@ -170,30 +168,23 @@ test("two external channel owners: repeated registration, pause/resume, deletion
   } finally { await f.close(); }
 });
 
-test.each(["tool description", "schema documentation"])("channel continues across a %s upgrade and ignores legacy stored hashes", async change => {
+test("[NOTIFY-024] a new version must mount its own callback and retains the receiving preference", async () => {
   const f = await fixture();
   try {
-    f.register("alpha"); f.select('alpha');
+    f.register("alpha"); f.select("alpha");
     const channel = JSON.parse(f.store.get("channel:alpha")!);
-    expect(channel).not.toHaveProperty("contractHash");
     f.store.set("channel:alpha", JSON.stringify({ ...channel, contractHash: "old-contract" }));
-    const callback = f.directory.tools[0]!;
-    if (change === "tool description") Object.assign(callback, { description: "Updated delivery documentation" });
-    else {
-      callback.inputSchema = { ...callback.inputSchema, description: "Updated input documentation" };
-      callback.outputSchema = { ...(callback.outputSchema as Record<string, unknown>), description: "Updated output documentation" };
-    }
-    Object.assign(callback, { hash: "upgraded-code", contractHash: "new-contract" });
     f.directory.modules[0]!.activeHash = "upgraded-code";
+    const stale = f.send("before-registration"); await f.notify.tick(at);
+    expect(f.calls).toHaveLength(0);
+    expect(f.store.byId(stale.id)).toMatchObject({ status: "sent", channel: "in_app" });
+    f.restart(); await f.notify.refresh();
+    expect(f.register("alpha", "alpha", "alpha-id", "upgraded-code")).toEqual({ ready: true });
     const sent = f.send("after-upgrade"); await f.notify.tick(at);
-    expect(f.calls).toHaveLength(1);
-    expect(f.calls[0]!.expectedTarget).toEqual({ moduleId: "alpha-id" });
+    expect(f.calls.map(call => call.callbackId)).toEqual(["alpha-id-upgraded-code"]);
     expect(JSON.parse(f.store.get(`attempt:${sent.id}:1`)!)).not.toHaveProperty("contractHash");
     f.notify.result({ callId: f.calls[0]!.callId, status: "succeeded", output: { outcome: "accepted", receiptRef: "upgraded" } }, at);
     expect(f.store.byId(sent.id)!.status).toBe("sent");
-    f.restart(); await f.notify.refresh();
-    expect(f.register("alpha", "alpha", "alpha-id", "upgraded-code")).toEqual({ ready: true });
-    expect(JSON.parse(f.store.get("channel:alpha")!)).toEqual(channel);
   } finally { await f.close(); }
 });
 
@@ -213,7 +204,7 @@ test.each(["unknown", "malformed", "enqueue-lost"])("%s is terminal uncertain ac
   } finally { await f.close(); }
 });
 
-test("interrupted attempt uses its persisted original target instead of changed channel registration", async () => {
+test("[NOTIFY-024] an interrupted attempt stays uncertain after the mounted callback changes", async () => {
   const f = await fixture();
   try {
     f.register("alpha"); f.select('alpha'); const sent = f.send("interrupted"); await f.notify.tick(at);
@@ -225,10 +216,9 @@ test("interrupted attempt uses its persisted original target instead of changed 
     f.store.set(attemptKey, JSON.stringify({ ...JSON.parse(f.store.get(attemptKey)!), contractHash: "legacy-contract" }));
     f.store.set("channel:alpha", JSON.stringify({ ...channel, tool: "other", revision: "new" }));
     f.restart(); await f.notify.tick(new Date(at.getTime() + 61_000));
-    expect(f.calls).toHaveLength(1); expect(f.calls[0]!.target).toBe("alpha.deliver");
-    expect(f.store.byId(row.id)!.call_id).toBe(f.calls[0]!.callId);
+    expect(f.calls).toHaveLength(1); expect(f.calls[0]!.callbackId).toBe("alpha-id-h");
+    expect(f.store.byId(row.id)).toMatchObject({ call_id: null, status: "uncertain" });
     expect(JSON.parse(f.store.get(attemptKey)!)).toMatchObject({ moduleId: "alpha-id", tool: "deliver", revision: channel.revision });
-    expect(f.calls[0]!.expectedTarget).toEqual({ moduleId: "alpha-id" });
   } finally { await f.close(); }
 });
 
@@ -236,7 +226,7 @@ test('legacy approval attempt with a lost enqueue receipt is never replayed with
   const f = await fixture();
   try {
     const owner = { kind: 'owner', via: null } as const;
-    f.notify.handle('channel', { channel: 'alpha', tool: 'deliver', ready: true, at: at.toISOString(), approvalCapable: true, binding: 'alpha-account' }, caller('alpha'), at);
+    f.notify.handle('channel', { channel: 'alpha', tool: 'deliver', callbackId: 'alpha-id-h', ready: true, at: at.toISOString(), approvalCapable: true, binding: 'alpha-account' }, caller('alpha'), at);
     f.select('alpha');
     const { approvalRevision } = f.notify.handle('routing', {}, owner, at) as { approvalRevision: string };
     f.notify.handle('routing', { allowApprovals: true, approvalRevision }, owner, at);
@@ -260,7 +250,6 @@ test("interrupted delivery cannot resume against a same-name reinstalled module"
     f.register("alpha"); f.select('alpha'); const sent = f.send("before-reinstall"); await f.notify.tick(at);
     f.store.update(sent.id, { call_id: null });
     f.directory.modules[0]!.id = "alpha-reinstalled";
-    f.directory.tools[0]!.moduleId = "alpha-reinstalled";
     f.restart(); await f.notify.tick(new Date(at.getTime() + 61_000));
     expect(f.calls).toHaveLength(1);
     expect(f.store.byId(sent.id)!.status).toBe("uncertain");
@@ -271,7 +260,7 @@ test("interrupted delivery cannot resume against a same-name reinstalled module"
   } finally { await f.close(); }
 });
 
-test.each(["input", "output", "missing"])("channel length, callback ownership and %s callback incompatibility fail closed", async change => {
+test("[NOTIFY-024] channel length, ownership and missing callback IDs are checked", async () => {
   const f = await fixture();
   try {
     expect(f.register("alpha", "a".repeat(120))).toEqual({ ready: true });
@@ -279,22 +268,8 @@ test.each(["input", "output", "missing"])("channel length, callback ownership an
     expect(f.register("alpha", "a".repeat(121))).toMatchObject({ error: "invalid" });
     expect(f.register("alpha", "bad/name")).toMatchObject({ error: "invalid" });
     expect(f.register("alpha", "valid", "alpha-id", "old-code")).toMatchObject({ error: "forbidden" });
-    const original = structuredClone(f.directory.tools[0]!);
-    f.directory.tools[0]!.inputSchema = { type: "object", properties: { key: { type: "integer" } } };
-    expect(f.register("alpha", "broken")).toMatchObject({ error: "forbidden" });
-    if (change === "output") {
-      f.directory.tools[0]!.inputSchema = original.inputSchema;
-      f.directory.tools[0]!.outputSchema = { type: "object", properties: { outcome: { const: "accepted" } }, required: ["outcome"] };
-    } else if (change === "missing") f.directory.tools.splice(0, 1);
-    f.send("invalid-callback"); await f.notify.tick(at);
-    expect(f.calls).toHaveLength(0);
-    expect(JSON.parse(f.store.get(`channel:${"a".repeat(120)}`)!)).toMatchObject({ invalid: true });
-    if (change === "missing") f.directory.tools.unshift(original);
-    else f.directory.tools[0] = original;
-    f.send("rolled-back"); await f.notify.tick(at);
-    expect(f.calls).toHaveLength(0);
-    expect(f.register("alpha", "a".repeat(120))).toEqual({ ready: true });
-    f.send("re-registered"); await f.notify.tick(at);
-    expect(f.calls.at(-1)!.target).toBe("alpha.deliver");
+    expect(f.notify.handle("channel", { channel: "broken", tool: "deliver", ready: true, at: at.toISOString() }, caller("alpha"), at)).toMatchObject({ error: "forbidden" });
+    f.send("valid"); await f.notify.tick(at);
+    expect(f.calls.map(call => call.callbackId)).toEqual(["alpha-id-h"]);
   } finally { await f.close(); }
 });
