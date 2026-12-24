@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNotify, type Caller, type CallResult } from "../notify";
-import { openStore } from "../store";
+import { openStore } from "../test-storage";
 import { testDirectory } from "../test-directory";
 
 const channel = "transport";

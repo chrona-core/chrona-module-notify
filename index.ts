@@ -1,11 +1,12 @@
 import { applicationCall, chrona, ModelError, on, readItems } from "chrona";
+import { storage } from "chrona/storage";
 import { openStore } from "./store";
 import { createNotify, type Caller, type CallResult } from "./notify";
 import { activityView } from "./activity";
 import { callbackReady } from "./registry";
 import { tickNotify } from "./facts";
 
-const store = openStore(chrona.paths.data);
+const store = openStore(storage.resource("notifications", "sqlite")());
 const notify = createNotify({ store, publicUrl: process.env.CHRONA_PUBLIC_URL ?? null,
   mounted: true,
   call: (_target, args, { callbackId, key }) => applicationCall("module-callback.enqueue", { callbackId, args, key }), status: callId => chrona.callStatus(callId),

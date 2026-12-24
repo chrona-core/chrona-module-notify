@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
-import { openStore } from "./store";
+import { openStore } from "./test-storage";
 import type { DeliveryOutcome } from "./budget";
 import { createNotify, type Caller } from "./notify";
 import { ingestKernelFacts, tickNotify } from "./facts";

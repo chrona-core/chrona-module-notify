@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createScriptSandbox } from "../Chrona/packages/host/src/runtime/script-sandbox";
-import { openStore } from "./store";
+import { openStore } from "./test-storage";
+import { storageConfig } from "./storage.config";
+const codeDir = join(import.meta.dir, "../release/notify");
 
 const now = "2026-10-21T04:00:00.000Z";
 test.each([false, true])("[NOTIFY-017] Notify author tests preserve storage and pass repeatedly (existing preferences and fixtures: %s)", async existing => {
@@ -33,7 +35,7 @@ test.each([false, true])("[NOTIFY-017] Notify author tests preserve storage and 
     } finally { store.close(); }
     const before = snapshot();
     for (const entry of ["test.ts", "test.ts", "format-test.ts"]) {
-      const result = await sandbox.runModule({ codeDir: import.meta.dir, dataDir: data, entry, input: { now, params: {} }, network: false, timeoutMs: 20_000 });
+      const result = await sandbox.runModule({ codeDir, resources: storageConfig, dataDir: data, entry, input: { now, params: {} }, network: false, timeoutMs: 20_000 });
       expect(result, `${entry}: ${result.error}`).toMatchObject({ status: "succeeded", exitCode: 0 });
       expect(snapshot()).toEqual(before);
     }
@@ -46,7 +48,7 @@ test("Notify author continuity rejects an unapplied migration and unreadable set
   await mkdir(data);
   const sandbox = createScriptSandbox({ dataDir: root });
   const run = (entry: string, input: unknown = { now, params: {} }) => sandbox.runModule({
-    codeDir: import.meta.dir, dataDir: data, entry, input, network: false, timeoutMs: 20_000,
+    codeDir, resources: storageConfig, dataDir: data, entry, input, network: false, timeoutMs: 20_000,
   });
   try {
     let store = openStore(data);

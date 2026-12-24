@@ -1,7 +1,17 @@
 import { strict as assert } from "node:assert";
 import { validSettings } from "./budget";
 import { createNotify } from "./notify";
-import { openStore } from "./store";
+import { openStore as initialize } from "./store";
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+export function fixtureDatabase(root: string) {
+  const dir = join(root, ".chrona-resources", "notifications");
+  mkdirSync(dir, { recursive: true });
+  return new Database(join(dir, "main.sqlite"), { create: true, strict: true });
+}
+export function openStore(root: string) { return initialize(fixtureDatabase(root)); }
 
 /** Exercise the supplied continuity copy without delivering or changing its notifications. */
 export function verifyStoredData(dir: string) {

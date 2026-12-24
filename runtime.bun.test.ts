@@ -3,7 +3,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { startModule } from "chrona/testing";
-import { openStore } from "./store";
+
+async function startNotify(options: Parameters<typeof startModule>[1]) {
+  const previous = process.env.CHRONA_MODULE;
+  process.env.CHRONA_MODULE = join(import.meta.dir, "../release/notify");
+  try { return await startModule("index.ts", options); }
+  finally {
+    if (previous === undefined) delete process.env.CHRONA_MODULE;
+    else process.env.CHRONA_MODULE = previous;
+  }
+}
+import { openStore } from "./test-storage";
 import { composeDigest } from "./budget";
 import { createNotify, type Caller } from "./notify";
 import { testDirectory } from "./test-directory";
@@ -98,7 +108,7 @@ test("[NOTIFY-022] receipt-status reads current delivery status only for the sen
     const oldData = process.env.CHRONA_DATA;
     process.env.CHRONA_DATA = dir;
     try {
-      module = await startModule("index.ts", { stubs: { "modules.list": unexpected } });
+      module = await startNotify({ stubs: { "modules.list": unexpected } });
     } finally {
       if (oldData === undefined) delete process.env.CHRONA_DATA;
       else process.env.CHRONA_DATA = oldData;
@@ -210,7 +220,7 @@ test("[NOTIFY-015] ambiguous or missing approval references and a revoked channe
   let module: Awaited<ReturnType<typeof startModule>> | undefined;
   try {
     try {
-      module = await startModule("index.ts", { stubs: {
+      module = await startNotify({ stubs: {
         "modules.list": () => ({ items: directory.modules, nextCursor: null }),
         "module-callback.describe": () => ({ moduleId: owner.moduleId, hash: owner.hash, tool: "deliver",
           input: directory.tools[0]!.inputSchema, output: directory.tools[0]!.outputSchema, readOnly: false }),

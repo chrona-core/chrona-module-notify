@@ -1,6 +1,5 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 import { DEFAULT_SETTINGS, type Level, type Settings } from "./budget";
 
 export type Format = "text" | "markdown";
@@ -13,8 +12,7 @@ export type Row = {
 export type NewRow = Pick<Row, "key" | "module_id" | "app" | "session_id" | "approval_id" | "scoped" | "level" | "web" | "responds" | "status" | "title" | "body" | "recipient" | "link" | "created_at"> & Partial<Pick<Row, "format" | "id" | "channel" | "attempts" | "last_error" | "sent_at" | "receipt_ref" | "feedback" | "next_attempt_at">>;
 
 /** The module's own state, in its data directory: notifications, settings and channel readiness. */
-export function openStore(dir: string) {
-  const db = new Database(join(dir, "notify.db"));
+export function openStore(db: Database) {
   db.exec(`PRAGMA journal_mode = WAL;
     CREATE TABLE IF NOT EXISTS notifications (
       id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, module_id TEXT, app TEXT, session_id TEXT, approval_id TEXT, scoped INTEGER NOT NULL DEFAULT 0,

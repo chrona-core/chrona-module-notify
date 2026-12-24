@@ -2,12 +2,12 @@
 import { strict as assert } from "node:assert";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 // @ts-expect-error Chrona supplies the test kernel at run time.
 import { startModule, paths } from "chrona/testing";
-import { openStore, type Store } from "./store";
+import type { Store } from "./store";
+import { openStore, fixtureDatabase } from "./test-storage";
 import { createNotify } from "./notify";
-import { migrateFormat } from "./migrate";
+import { migrateFormat } from "./format-migration";
 import { testDirectory } from "./test-directory";
 
 const root = await mkdtemp(join(paths.data, "format-"));
@@ -134,7 +134,7 @@ try {
   finally { store.close(); }
 
   // Actual v1 SQLite fixture: all previous fields, receipt/lease/settings/readiness survive CLI upgrade.
-  const legacyDir = await fresh("legacy"); const legacy = new Database(join(legacyDir, "notify.db"));
+  const legacyDir = await fresh("legacy"); const legacy = fixtureDatabase(legacyDir);
   legacy.exec(`CREATE TABLE notifications (
     id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, module_id TEXT, app TEXT, session_id TEXT, approval_id TEXT, scoped INTEGER NOT NULL DEFAULT 0,
     level TEXT NOT NULL, web INTEGER NOT NULL DEFAULT 0, responds INTEGER NOT NULL DEFAULT 0, channel TEXT NOT NULL DEFAULT 'in_app', status TEXT NOT NULL,
@@ -145,10 +145,10 @@ try {
   legacy.run("INSERT INTO kv VALUES (?,?)", ["channel:chrona_qqbot", JSON.stringify({ ready: true, at: noon.getTime() })]);
   legacy.run("INSERT INTO kv VALUES (?,?)", ["settings", JSON.stringify({ dailyCap: 7, quietHours: null, timezone: "UTC", digestAt: "09:00" })]);
   const before = legacy.query("SELECT * FROM notifications").get(); legacy.close();
-  const migration = Bun.spawn([process.execPath, "--no-install", "migrate.ts"], { env: { ...process.env, CHRONA_DATA: legacyDir }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const migration = Bun.spawn([process.execPath, "--no-install", "--preload", process.env.CHRONA_SDK_LOADER!, "migrate.ts"], { env: { ...process.env, CHRONA_DATA: legacyDir }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   migration.stdin.write(JSON.stringify({ migrate: { from: 1, to: 2 }, now: noon.toISOString() })); migration.stdin.end();
   assert.equal(await migration.exited, 0, await new Response(migration.stderr).text());
-  migrateFormat(legacyDir); // repeat is harmless
+  migrateFormat(fixtureDatabase(legacyDir)); // repeat is harmless
   store = openStore(legacyDir); h = harness(store);
   try {
     const { format, ...after } = store.byKey("legacy")!;

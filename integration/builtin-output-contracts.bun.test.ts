@@ -5,12 +5,12 @@ import { join } from "node:path";
 import { compileModuleOutput, moduleOutputSchema, moduleManifestSchema, type ModuleTool } from "../../Chrona/packages/contracts/src/steward";
 import { createFiles } from "../../chrona-module-files/files";
 import { createNotify, type Caller as NotifyCaller } from "../notify";
-import { openStore } from "../store";
+import { openStore } from "../test-storage";
 
 const manifests = await Promise.all([
   "pi", "web", "notify", "author", "mind", "chat", "qq", "mcp", "files",
 ].map(async name => {
-  const parsed = moduleManifestSchema.parse(await Bun.file(join(import.meta.dirname, "../..", `chrona-module-${name}`, "module.json")).json());
+  const parsed = moduleManifestSchema.parse(await Bun.file(join(import.meta.dirname, "../../release", name, "module.json")).json());
   expect(parsed.name).toBe(name);
   return [parsed.name, parsed] as const;
 }));

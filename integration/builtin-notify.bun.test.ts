@@ -8,7 +8,13 @@ import { createModulePackages } from "../../Chrona/packages/host/src/packages/mo
 import { moduleSupervisor } from "../../Chrona/packages/kernel/src/modules/module-supervisor";
 import { callSync, kernelOrigin, drainCalls } from "../../Chrona/packages/kernel/src/modules/module-calls";
 import { selectFactConsumer } from "../../Chrona/packages/kernel/src/notification-facts";
-import { seedTestModuleRelease } from "../../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
+import { moduleContext } from "../../Chrona/packages/kernel/src/modules/module-context";
+import { detachModule } from "../../Chrona/packages/kernel/src/modules/module-remove";
+import { buildManagedChange, currentRelease } from "../../Chrona/packages/kernel/src/modules/generation-store";
+import { activateGeneration } from "../../Chrona/packages/kernel/src/modules/module-generation";
+import { requestStatus } from "../../Chrona/packages/kernel/src/modules/module-status";
+import { checkoutModule } from "../../Chrona/packages/kernel/src/modules/module-files";
+import { seedTestModuleRelease, selectTestVersion, installTestModuleVersion, storeTestModuleMaterial } from "../../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
 import { snapshotModuleMaterial, storeVersionMaterial } from "../../Chrona/packages/kernel/src/modules/module-artifacts";
 import { resolveExternalRelease } from "../../Chrona/packages/kernel/src/modules/module-release";
 import { testDb } from "../../Chrona/packages/kernel/src/__testing__/test-db";
@@ -32,7 +38,7 @@ test("[NOTIFY-024] real Notify routes mounted channels across restart, pause, re
   const ports: StewardPorts = { db, dataDir, now: () => new Date(), publicUrl: null, moduleExternalResources: resources,
     packages: createModulePackages({ dataDir }), sandbox: { ...runtime.health, runModule: runtime.runModule, startModule: runtime.startModule } };
   try {
-    await mkdir(resources, { recursive: true }); const source = join(import.meta.dirname, ".."), destination = join(resources, "notify");
+    await mkdir(resources, { recursive: true }); const source = join(import.meta.dirname, "../../release/notify"), destination = join(resources, "notify");
     const material = await Bun.file(join(source, "chrona-material.json")).json() as { source: string[]; artifacts: { path: string }[] };
     for (const path of ["chrona-material.json", ...material.source, ...material.artifacts.map(item => item.path)]) {
       const target = join(destination, path);
@@ -43,23 +49,22 @@ test("[NOTIFY-024] real Notify routes mounted channels across restart, pause, re
     const release = await resolveExternalRelease(ports, "notify");
     const workspaceId = (await db.workspace.create({ data: { name: "notify-routed" } })).id;
     const notify = await db.module.create({ data: { workspaceId, name: "notify", activeHash: release.hash } });
-    await selectFactConsumer(db, workspaceId, notify.id, ports.now());
     await db.moduleVersion.create({ data: { moduleId: notify.id, hash: release.hash, manifest: release.manifest, source: "user", status: "approved", intent: {}, report: {} } });
-    expect(await storeVersionMaterial(join(dataDir, "platform"), await snapshotModuleMaterial(resources, "notify"))).toBe(release.hash);
+    const files = await snapshotModuleMaterial(resources, "notify");
+    expect(await storeVersionMaterial(join(dataDir, "platform"), files)).toBe(release.hash);
+    await checkoutModule(join(dataDir, "platform"), "store/" + release.hash, files);
+    await selectTestVersion(ports, notify.id, release.hash);
+    await selectFactConsumer(db, workspaceId, notify.id, ports.now());
+    const context = moduleContext(ports, workspaceId);
     async function transport(name: string) {
-      const manifest = transportManifest(name), code = join(resources, name);
-      await mkdir(code, { recursive: true }); await writeFile(join(code, "module.json"), JSON.stringify(manifest));
-      await writeFile(join(code, "index.ts"), `import {on,chrona} from "chrona"; import {appendFileSync} from "node:fs"; import {join} from "node:path";
-on("tool",async ev=>{if(ev.id==="delivery-status")return {result:{receipt:ev.args.key}};appendFileSync(join(chrona.paths.data,"sent.jsonl"),JSON.stringify({args:ev.args,caller:ev.caller})+"\\n");return {result:{outcome:"accepted",receiptRef:ev.args.key}};});`);
-      await writeFile(join(code, "test.ts"), "export {};");
-      await seedTestModuleRelease(resources, name);
-      const hash = await storeVersionMaterial(join(dataDir, "platform"), await snapshotModuleMaterial(resources, name));
-      const row = await db.module.create({ data: { workspaceId, name, activeHash: hash } });
-      await db.moduleVersion.create({ data: { moduleId: row.id, hash, manifest, source: "user", status: "approved", intent: {}, report: {} } });
-      return row;
+      const row = await db.module.create({ data: { workspaceId, name } });
+      const code = `import {on,chrona} from "chrona"; import {appendFileSync} from "node:fs"; import {join} from "node:path";
+on("tool",async ev=>{if(ev.id==="delivery-status")return {result:{receipt:ev.args.key}};appendFileSync(join(chrona.paths.data,"sent.jsonl"),JSON.stringify({args:ev.args,caller:ev.caller})+"\\n");return {result:{outcome:"accepted",receiptRef:ev.args.key}};});`;
+      const activeHash = await installTestModuleVersion(ports, row, transportManifest(name), "transport", code);
+      return { ...row, activeHash, code };
     }
     const alpha = await transport("alpha"), beta = await transport("beta");
-    const originFor = (row: typeof alpha) => ({ workspaceId, caller: { kind: "module" as const, module: row.name, moduleId: row.id, hash: row.activeHash! }, chain: [], path: [] });
+    const originFor = (row: Pick<typeof alpha, "id" | "name" | "activeHash">) => ({ workspaceId, caller: { kind: "module" as const, module: row.name, moduleId: row.id, hash: row.activeHash! }, chain: [], path: [] });
     const mount = async (row: typeof alpha, tool = "deliver") => (await callSync(ports, originFor(row), "module-callback.mount", { recipientId: notify.id, tool })).output as { callbackId: string };
     const [alphaMount, betaMount] = await Promise.all([mount(alpha), mount(beta)]);
     expect(await mount(alpha)).toEqual(alphaMount);
@@ -98,18 +103,12 @@ on("tool",async ev=>{if(ev.id==="delivery-status")return {result:{receipt:ev.arg
       }
       throw new Error(`notification not settled: ${key}`);
     }
-    for (const row of [alpha, beta]) {
-      const changed = transportManifest(row.name);
-      changed.tools[0]!.description = "Updated offline delivery description";
-      (changed.tools[0]!.output as { properties: { receiptRef: { type: string; description?: string } } }).properties.receiptRef = { type: "string", description: "Transport receipt" };
-      await db.moduleVersion.update({ where: { moduleId_hash: { moduleId: row.id, hash: row.activeHash! } }, data: { manifest: changed } });
-    }
     await send("one"); await send("one");
     await moduleSupervisor(ports).settleModule(notify.id);
     await send("after-restart");
     const sent = async (row: typeof alpha) => { try { return (await readFile(join(dataDir, "platform/data", row.id, "sent.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line)); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; } };
     expect((await sent(alpha)).map(item => item.args.title)).toEqual(["one", "after-restart"]); expect(await sent(beta)).toEqual([]);
-    await db.module.update({ where: { id: alpha.id }, data: { status: "paused" } });
+    await requestStatus(context, alpha.id, "paused", "Pause the primary channel");
     expect(await send("while-paused")).toBe("in_app");
     await expect(status()).rejects.toMatchObject({ code: "forbidden" });
     expect(await sent(beta)).toEqual([]);
@@ -117,13 +116,19 @@ on("tool",async ev=>{if(ev.id==="delivery-status")return {result:{receipt:ev.arg
     await send("two");
     expect((await sent(beta)).map(item => item.args.title)).toEqual(["two"]);
     expect((await sent(alpha))).toHaveLength(2);
-    const replacementHash = (await db.moduleVersion.create({ data: { moduleId: beta.id, hash: "fixture-beta-new", manifest: transportManifest(beta.name), source: "user", status: "approved", intent: {}, report: {} } })).hash;
-    await db.module.update({ where: { id: beta.id }, data: { activeHash: replacementHash } });
+    const original = (await currentRelease(db, workspaceId))!;
+    const changed = transportManifest(beta.name);
+    changed.tools[0]!.description = "Updated offline delivery description";
+    const hash = await storeTestModuleMaterial(context.platform, changed, "updated", beta.code);
+    await db.moduleVersion.create({ data: { moduleId: beta.id, hash, manifest: changed, source: "user", status: "approved", intent: {}, report: {} } });
+    const next = await buildManagedChange(context, db, beta.name, { hash });
+    await activateGeneration(context, next.id);
     await send("new-version-unregistered");
     expect((await sent(beta))).toHaveLength(1);
-    await db.module.update({ where: { id: beta.id }, data: { activeHash: beta.activeHash } });
+    await activateGeneration(context, original.id);
     await send("rollback");
     expect((await sent(beta)).map(item => item.args.title)).toEqual(["two", "rollback"]);
+    await detachModule(context, alpha.id);
     await db.module.delete({ where: { id: alpha.id } });
     const replacement = await transport(alpha.name);
     expect(replacement.id).not.toBe(alpha.id);
@@ -138,6 +143,6 @@ on("tool",async ev=>{if(ev.id==="delivery-status")return {result:{receipt:ev.arg
     const calls = await db.moduleInvocation.findMany({ where: { workspaceId, tool: "deliver" } });
     expect(calls).toHaveLength(5);
     const recipients = new Map([["one", alpha.id], ["after-restart", alpha.id], ["two", beta.id], ["rollback", beta.id], ["replacement", replacement.id]]);
-    for (const invocation of calls) expect(invocation).toMatchObject({ targetModuleId: recipients.get((invocation.args as { title: string }).title), targetContractHash: null });
+    for (const invocation of calls) expect(invocation).toMatchObject({ targetModuleId: recipients.get((invocation.args as { title: string }).title) });
   } finally { await moduleSupervisor(ports).stop(); await db.$disconnect(); await rm(dataDir, { recursive: true, force: true }); }
 }, 60_000);

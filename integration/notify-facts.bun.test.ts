@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
-import { openStore } from "../store";
+import { openStore } from "../test-storage";
 import { createNotify } from "../notify";
 import { ingestKernelFacts } from "../facts";
 import { testDb } from "../../Chrona/packages/kernel/src/__testing__/test-db";

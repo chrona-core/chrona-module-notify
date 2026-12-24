@@ -1,4 +1,4 @@
-{
+export const moduleConfig = {
   "manifestVersion": 1,
   "version": "0.1.0",
   "provides": {
@@ -33,7 +33,28 @@
       "idempotent": true,
       "output": {
         "anyOf": [
-          { "type": "object", "properties": { "version": { "const": 1 }, "sections": { "type": "array", "items": { "type": "object" } }, "values": { "type": "object" } }, "required": ["version", "sections", "values"] },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "const": 1
+              },
+              "sections": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "values": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "version",
+              "sections",
+              "values"
+            ]
+          },
           {
             "type": "object",
             "properties": {
@@ -111,8 +132,18 @@
           "settings": {
             "type": "string"
           },
-          "action": { "type": "string", "enum": ["read", "write"] },
-          "values": { "type": "object", "properties": {}, "additionalProperties": true }
+          "action": {
+            "type": "string",
+            "enum": [
+              "read",
+              "write"
+            ]
+          },
+          "values": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": true
+          }
         }
       }
     },
@@ -392,9 +423,20 @@
             "type": "object",
             "properties": {
               "error": {
-                "enum": ["invalid", "unavailable"]
+                "enum": [
+                  "invalid",
+                  "unavailable"
+                ]
               },
-              "reason": { "enum": ["digest", "daily-cap", "quiet-hours", "web-only", "channel-unavailable"] },
+              "reason": {
+                "enum": [
+                  "digest",
+                  "daily-cap",
+                  "quiet-hours",
+                  "web-only",
+                  "channel-unavailable"
+                ]
+              },
               "message": {
                 "type": "string"
               }
@@ -468,8 +510,12 @@
             "type": "boolean",
             "description": "Answers something the user asked: no cap or quiet hours"
           },
-          "followUpSource": { "type": "string" },
-          "followUpHours": { "type": "integer" },
+          "followUpSource": {
+            "type": "string"
+          },
+          "followUpHours": {
+            "type": "integer"
+          },
           "recipient": {
             "type": "string",
             "description": "Channel recipient to pin the message to"
@@ -482,23 +528,56 @@
       "contract": "delivery",
       "agentTool": false,
       "description": "Read the current delivery status of the caller's notification by its original send key.",
-      "visibility": ["modules"],
+      "visibility": [
+        "modules"
+      ],
       "readOnly": true,
       "idempotent": true,
       "retainInput": false,
       "parameters": {
         "type": "object",
-        "required": ["key"],
-        "properties": { "key": { "type": "string" }, "id": { "type": "string" } }
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
       },
       "output": {
         "type": "object",
-        "required": ["id", "status", "sentAt", "lastError"],
+        "required": [
+          "id",
+          "status",
+          "sentAt",
+          "lastError"
+        ],
         "properties": {
-          "id": { "type": ["string", "null"] },
-          "status": { "type": "string" },
-          "sentAt": { "type": ["string", "null"] },
-          "lastError": { "type": ["string", "null"] }
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "sentAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         },
         "additionalProperties": false
       }
@@ -573,15 +652,28 @@
             "type": "string",
             "description": "Local tool name, without a module prefix"
           },
-          "callbackId": { "type": "string" },
-          "statusCallbackId": { "type": "string" },
+          "callbackId": {
+            "type": "string"
+          },
+          "statusCallbackId": {
+            "type": "string"
+          },
           "ready": {
             "type": "boolean"
           },
-          "approvalCapable": { "type": "boolean" },
-          "requestAccess": { "type": "boolean", "description": "Ask the owner to authorize this bound channel for notifications and approvals" },
-          "followUpCapable": { "type": "boolean" },
-          "binding": { "type": "string" },
+          "approvalCapable": {
+            "type": "boolean"
+          },
+          "requestAccess": {
+            "type": "boolean",
+            "description": "Ask the owner to authorize this bound channel for notifications and approvals"
+          },
+          "followUpCapable": {
+            "type": "boolean"
+          },
+          "binding": {
+            "type": "string"
+          },
           "at": {
             "type": "string"
           }
@@ -592,56 +684,270 @@
       "name": "routing",
       "agentTool": false,
       "description": "Read or update notification routing. Use in_app for Web. To request channel access again, first read routing with no arguments, then pass the returned channel name as retryAccess and its receiveRevision. For QQ, use chrona_qqbot. The user still decides the new approval.",
-      "visibility": ["owner"],
+      "visibility": [
+        "owner"
+      ],
       "parameters": {
         "type": "object",
-        "properties": { "primary": { "type": "string" }, "allowApprovals": { "type": "boolean" }, "approvalRevision": { "type": "string" }, "receiveChannel": { "type": "string" }, "allowReceiving": { "type": "boolean" }, "receiveRevision": { "type": "string" }, "retryAccess": { "type": "string" } }
-      },
-      "output": { "anyOf": [{
-        "type": "object",
-        "required": ["primary", "channels", "approvalRevision", "approvalsAllowed"],
         "properties": {
-          "primary": { "type": "string" },
-          "approvalRevision": { "type": ["string", "null"] },
-          "approvalsAllowed": { "type": "boolean" },
-          "channels": { "type": "array", "items": { "type": "object", "required": ["name", "moduleId", "ready", "receiving", "receiveRevision"], "properties": { "name": { "type": "string" }, "moduleId": { "type": "string" }, "ready": { "type": "boolean" }, "receiving": { "type": "boolean" }, "receiveRevision": { "type": "string" } }, "additionalProperties": false } }
-        },
-        "additionalProperties": false
-      }, { "type": "object", "required": ["error", "message"], "properties": { "error": { "enum": ["invalid", "forbidden"] }, "message": { "type": "string" } }, "additionalProperties": false }] }
+          "primary": {
+            "type": "string"
+          },
+          "allowApprovals": {
+            "type": "boolean"
+          },
+          "approvalRevision": {
+            "type": "string"
+          },
+          "receiveChannel": {
+            "type": "string"
+          },
+          "allowReceiving": {
+            "type": "boolean"
+          },
+          "receiveRevision": {
+            "type": "string"
+          },
+          "retryAccess": {
+            "type": "string"
+          }
+        }
+      },
+      "output": {
+        "anyOf": [
+          {
+            "type": "object",
+            "required": [
+              "primary",
+              "channels",
+              "approvalRevision",
+              "approvalsAllowed"
+            ],
+            "properties": {
+              "primary": {
+                "type": "string"
+              },
+              "approvalRevision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "approvalsAllowed": {
+                "type": "boolean"
+              },
+              "channels": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "moduleId",
+                    "ready",
+                    "receiving",
+                    "receiveRevision"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "moduleId": {
+                      "type": "string"
+                    },
+                    "ready": {
+                      "type": "boolean"
+                    },
+                    "receiving": {
+                      "type": "boolean"
+                    },
+                    "receiveRevision": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "error",
+              "message"
+            ],
+            "properties": {
+              "error": {
+                "enum": [
+                  "invalid",
+                  "forbidden"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      }
     },
     {
       "name": "approval-access",
       "contract": "delivery",
       "agentTool": false,
       "description": "Check whether this exact caller is the user-authorized approval channel.",
-      "visibility": ["modules"],
+      "visibility": [
+        "modules"
+      ],
       "readOnly": true,
-      "parameters": { "type": "object", "required": ["channel", "binding"], "properties": { "channel": { "type": "string" }, "binding": { "type": "string" } } },
-      "output": { "type": "object", "required": ["allowed"], "properties": { "allowed": { "type": "boolean" } }, "additionalProperties": false }
+      "parameters": {
+        "type": "object",
+        "required": [
+          "channel",
+          "binding"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "binding": {
+            "type": "string"
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "required": [
+          "allowed"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      }
     },
     {
       "name": "follow-up-access",
       "contract": "delivery",
       "agentTool": false,
       "description": "Verify the receiving grant and exact route of a queued original-conversation follow-up. Only its channel may query it.",
-      "visibility": ["modules"],
+      "visibility": [
+        "modules"
+      ],
       "readOnly": true,
-      "parameters": { "type": "object", "properties": { "key": { "type": "string" } }, "required": ["key"] },
-      "output": { "type": "object", "properties": { "allowed": { "type": "boolean" } }, "required": ["allowed"], "additionalProperties": false }
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "allowed"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "name": "follow-up-status",
       "contract": "delivery",
       "agentTool": false,
       "description": "Read the caller's original conversation notification delivery receipt by its request key.",
-      "visibility": ["modules"],
+      "visibility": [
+        "modules"
+      ],
       "idempotent": true,
       "retainInput": false,
-      "parameters": { "type": "object", "required": ["key"], "properties": { "key": { "type": "string" } } },
-      "output": { "type": "object", "required": ["receipt", "acceptedAt", "reply", "coveredThrough", "status"], "properties": {
-        "receipt": { "type": ["string", "null"] }, "acceptedAt": { "type": ["string", "null"] }, "coveredThrough": { "type": ["string", "null"] }, "coverageGap": { "type": "boolean" },
-        "reply": { "anyOf": [{ "type": "null" }, { "type": "object", "properties": { "value": { "type": "string", "enum": ["start", "pause", "cancel"] }, "receivedAt": { "type": "string" } }, "required": ["value", "receivedAt"], "additionalProperties": false }] }, "status": { "type": "string" }
-      }, "additionalProperties": false }
+      "parameters": {
+        "type": "object",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "required": [
+          "receipt",
+          "acceptedAt",
+          "reply",
+          "coveredThrough",
+          "status"
+        ],
+        "properties": {
+          "receipt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "acceptedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coveredThrough": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverageGap": {
+            "type": "boolean"
+          },
+          "reply": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "value": {
+                    "type": "string",
+                    "enum": [
+                      "start",
+                      "pause",
+                      "cancel"
+                    ]
+                  },
+                  "receivedAt": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "value",
+                  "receivedAt"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
     },
     {
       "name": "approval-decision",
@@ -649,9 +955,56 @@
       "agentCallable": false,
       "agentTool": false,
       "description": "Forward a one-time owner decision from the authorized channel and account to the kernel.",
-      "visibility": ["modules"],
-      "parameters": { "type": "object", "required": ["channel", "binding", "approval", "decision"], "properties": { "channel": { "type": "string" }, "binding": { "type": "string" }, "approval": { "type": "string" }, "decision": { "type": "string", "enum": ["approve", "deny"] } } },
-      "output": { "type": "object", "required": ["status"], "properties": { "status": { "enum": ["resolved", "forbidden", "ambiguous", "missing"] }, "title": { "type": "string" } }, "additionalProperties": false }
+      "visibility": [
+        "modules"
+      ],
+      "parameters": {
+        "type": "object",
+        "required": [
+          "channel",
+          "binding",
+          "approval",
+          "decision"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "binding": {
+            "type": "string"
+          },
+          "approval": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "deny"
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "resolved",
+              "forbidden",
+              "ambiguous",
+              "missing"
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
     },
     {
       "name": "list",
@@ -773,7 +1126,9 @@
           "limit": {
             "type": "number"
           },
-          "failedOnly": { "type": "boolean" }
+          "failedOnly": {
+            "type": "boolean"
+          }
         }
       }
     },
@@ -1157,5 +1512,15 @@
   "tests": [
     "test.ts",
     "format-test.ts"
-  ]
-}
+  ],
+  "metadata": {
+    "schema": 1,
+    "title": "Notifications",
+    "titleZh": "通知",
+    "description": "统一管理通知、免打扰时段和投递渠道。",
+    "descriptionEn": "Manage notifications, quiet hours, and delivery channels.",
+    "category": "Productivity",
+    "categoryZh": "效率工具",
+    "icon": "bell"
+  }
+};

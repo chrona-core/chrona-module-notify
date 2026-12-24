@@ -1,14 +1,15 @@
 import { expect, test } from "bun:test";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import { moduleManifestSchema } from "../Chrona/packages/contracts/src/steward";
 import { agentFixture } from "../chrona-module-pi/integration/agent-application.fixtures";
-import { installTestModuleVersion } from "../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
+import { installTestModuleVersion, selectTestVersion } from "../Chrona/packages/kernel/src/__testing__/module-release-test-fixture";
 import { snapshotModuleMaterial, storeVersionMaterial } from "../Chrona/packages/kernel/src/modules/module-artifacts";
 import { callSync, drainCalls, kernelOrigin } from "../Chrona/packages/kernel/src/modules/module-calls";
 import { admitContextPrimitive } from "../Chrona/packages/kernel/src/agent/agent-context";
 import { callContextTool, contextRunTools } from "../Chrona/packages/kernel/src/agent/agent-context-tools";
 import { createRuns } from "../Chrona/packages/kernel/src/execution/runs";
-import manifest from "./module.json";
+import manifest from "../release/notify/module.json";
+import { cp } from "node:fs/promises";
 import type { settingsForm } from "./settings-form";
 import type { Settings } from "./budget";
 type SettingsView = { settings: Settings; form: ReturnType<typeof settingsForm> };
@@ -30,10 +31,11 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
   const owner = { ...kernelOrigin(f.workspaceId), caller: { kind: "owner" as const, via: null } };
   try {
     const notify = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "notify" } });
-    const material = await snapshotModuleMaterial(dirname(import.meta.dir), basename(import.meta.dir));
+    const material = await snapshotModuleMaterial(join(import.meta.dir, "../release"), "notify", { verifyTree: true });
     const hash = await storeVersionMaterial(join(f.ports.dataDir, "platform"), material);
     await f.ports.db.moduleVersion.create({ data: { moduleId: notify.id, hash, manifest: parsed, source: "user", status: "approved", intent: {}, report: {} } });
-    await f.ports.db.module.update({ where: { id: notify.id }, data: { activeHash: hash } });
+    await cp(join(import.meta.dir, "../release/notify"), join(f.ports.dataDir, "platform/store", hash), { recursive: true });
+    await selectTestVersion(f.ports, notify.id, hash);
     const web = await f.ports.db.module.findFirstOrThrow({ where: { workspaceId: f.workspaceId, name: "web" } });
     const adapter = parsed.tools.find(tool => tool.name === "ui-settings")!;
     const routing = parsed.tools.find(tool => tool.name === "routing")!;
@@ -141,7 +143,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     const [beforeUpgrade] = await waitFor(openRequests, requests => requests.length === 1);
     expect(beforeUpgrade!.id).not.toBe(latest!.id);
     expect((await decide('latest-account')).output).toEqual({ status: 'forbidden' });
-    await f.ports.db.module.update({ where: { id: transport.id }, data: { activeHash: 'replacement-version' } });
+    await installTestModuleVersion(f.ports, transport, transportManifest, 'replacement-version');
     await waitFor(openRequests, requests => requests.length === 0);
     expect(await f.ports.db.approval.findUnique({ where: { id: beforeUpgrade!.id } })).toMatchObject({ status: 'withdrawn' });
     const ownerTools = ["ui-settings", "settings", "status", "routing"];

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createNotify, type Caller } from "./notify";
-import { openStore } from "./store";
+import { openStore } from "./test-storage";
 import { testDirectory } from "./test-directory";
 import { lifecycleNotice } from "./lifecycle";
 
