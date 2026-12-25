@@ -23,6 +23,7 @@ export function openStore(db: Database) {
     CREATE INDEX IF NOT EXISTS notifications_created ON notifications(created_at);
     CREATE INDEX IF NOT EXISTS notifications_call ON notifications(call_id);
     CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+  let preferences = DEFAULT_SETTINGS;
   const get = (key: string) => (db.query("SELECT value FROM kv WHERE key = ?").get(key) as { value: string } | null)?.value ?? null;
   const set = (key: string, value: string) => db.run("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value]);
   const row = (sql: string, ...args: (string | number | null)[]) => db.query(sql).get(...args) as Row | null;
@@ -45,7 +46,8 @@ export function openStore(db: Database) {
       if (!entries.length) return;
       db.run(`UPDATE notifications SET ${entries.map(([name]) => `${name} = ?`).join(", ")} WHERE id = ?`, [...entries.map(([, value]) => value as string | number | null), id]);
     },
-    settings(): Settings { const value = get("settings"); return value ? JSON.parse(value) as Settings : DEFAULT_SETTINGS; },
+    settings: () => preferences,
+    applySettings(value: Settings) { preferences = value; },
     close: () => db.close(),
   };
 }

@@ -28,6 +28,8 @@ export function verifyStoredData(dir: string) {
     }
     const unavailable = async (): Promise<never> => { throw new Error("Storage verification must not dispatch calls"); };
     const notify = createNotify({ store, publicUrl: null, listModules: unavailable, enqueue: unavailable, status: unavailable });
+    const legacy = store.get("settings");
+    if (legacy !== null) assert.ok(validSettings(JSON.parse(legacy)));
     const settings = store.settings();
     assert.ok(validSettings(settings));
     const now = new Date();

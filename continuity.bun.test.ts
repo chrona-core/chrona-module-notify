@@ -65,7 +65,7 @@ test("Notify author continuity rejects an unapplied migration and unreadable set
     store = openStore(data);
     try {
       expect(store.byId("legacy")).toEqual(before);
-      expect(store.settings().dailyCap).toBe(7);
+      expect(JSON.parse(store.get("settings")!).dailyCap).toBe(7);
       store.set("settings", "invalid json");
     } finally { store.close(); }
     expect(await run("test.ts")).toMatchObject({ status: "failed", exitCode: 1 });

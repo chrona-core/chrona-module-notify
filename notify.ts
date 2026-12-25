@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { ModuleIdentity } from "./registry";
 import { approvalNoticeBody } from "./approval";
 import { lifecycleNotice } from "./lifecycle";
-import { parseSettingsForm, settingsForm } from "./settings-form";
+import { parseSettingsForm, preferences, settingsForm } from "./settings-form";
 
 // Built-in modules run standalone: these mirror Chrona's contract (caller, call replies).
 export type Caller = { kind: "module"; module: string; moduleId: string; hash: string } | { kind: "owner"; via: string | null } | { kind: "kernel" };
@@ -378,66 +378,38 @@ class NotifyRuntime {
       for (const folded of due) this.store.update(folded.id, { digest_id: row.id });
     })();
   }
-  private configure(args: Args) {
-    const at = Date.parse(String(args.at));
-    if (!Number.isFinite(at)) return { error: "invalid", message: "at must be a time" };
-    if (Number(this.store.get("settings_at") ?? 0) > at) return { ignored: true };
-    const settings: Settings = { dailyCap: Number(args["daily-cap"]), timezone: String(args.timezone), digestAt: String(args["digest-at"]),
-      quietHours: text(args["quiet-start"]) && text(args["quiet-end"]) ? { start: String(args["quiet-start"]), end: String(args["quiet-end"]) } : null };
-    if (!validSettings(settings)) return { error: "invalid", message: "Invalid notification settings" };
-    this.store.set("settings", JSON.stringify(settings)); this.store.set("settings_at", String(at));
-    return { settings };
-  }
-  private settings(args: Args, now: Date) {
-    if (args.action === "read" || args.action === "write") {
+  private settings(args: Args) {
+    if (args.action === undefined && !Object.keys(args).length) return { settings: this.store.settings() };
+    let settings = this.store.settings();
+    if (args.action === "validate" || args.action === "write") {
+      if (!args.values || typeof args.values !== "object" || Array.isArray(args.values)) return { error: "invalid", message: "通知设置格式无效" };
+      const values = args.values as Args;
       if (args.action === "write") {
-        if (!args.values || typeof args.values !== "object" || Array.isArray(args.values)) return { error: "invalid", message: "通知设置格式无效" };
-        const values = { ...args.values } as Args;
-        const primary = values.primaryChannel;
-        delete values.primaryChannel;
-        const form = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, typeof value === "number" ? String(value) : value]));
-        const settings = parseSettingsForm({ ...settingsForm(this.store.settings()), ...form });
-        if (!settings || !validSettings(settings)) return { error: "invalid", message: "通知设置无效，请检查每日上限、时区和时间" };
-        const saved = this.store.db.transaction(() => {
-          if (primary !== undefined) {
-            const routed = this.routing({ primary });
-            if ("error" in routed) return routed;
-          }
-          return this.saveSettings(settings, now);
-        })();
+        if (Object.keys(values).join() !== "primaryChannel" || typeof values.primaryChannel !== "string") return { error: "invalid", message: "请通过声明式配置修改通知偏好" };
+        const saved = this.routing({ primary: values.primaryChannel });
         if ("error" in saved) return saved;
+      } else {
+        const next = preferences({ ...settingsForm(settings), ...values });
+        if (!next) return { error: "invalid", message: "通知设置无效，请检查每日上限、时区和时间" };
+        settings = next;
       }
-      const settings = this.store.settings(), routing = this.routing({});
-      if ("error" in routing) return routing;
-      const options = [{ value: "in_app", label: "Web" }, ...routing.channels.filter(channel => channel.ready && channel.receiving).map(channel => ({ value: channel.name, label: channel.name }))];
-      return { version: 1, sections: [{ id: "delivery", title: "通知偏好", fields: [
-        { key: "daily-cap", kind: "number", label: "每日通知上限", min: 0, max: 50, step: 1, required: true },
-        { key: "timezone", kind: "string", label: "时区", required: true },
-        { key: "digest-at", kind: "string", label: "摘要时间", placeholder: "09:00", required: true },
-        { key: "quiet-start", kind: "string", label: "免打扰开始", placeholder: "23:00" },
-        { key: "quiet-end", kind: "string", label: "免打扰结束", placeholder: "08:00" },
-      ] }, { id: "routing", title: "发送渠道", fields: [{ key: "primaryChannel", kind: "select", label: "默认渠道", options }],
-        banners: [{ tone: routing.approvalsAllowed ? "success" : "info", text: routing.approvalsAllowed ? "渠道已获审批权限" : "未授予渠道审批权限" }] }],
-        values: { ...settingsForm(settings), "daily-cap": settings.dailyCap, primaryChannel: routing.primary } };
-    }
-    if (args.settings === undefined) return { settings: this.store.settings() };
-    let value: unknown;
-    try { value = JSON.parse(String(args.settings)); } catch { return { error: "invalid", message: "settings must be JSON" }; }
-    if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join(",") !== "dailyCap,digestAt,quietHours,timezone" || !validSettings(value as Settings)) return { error: "invalid", message: "Invalid notification settings" };
-    return this.saveSettings(value as Settings, now);
+    } else if (args.action !== "read") return { error: "invalid", message: "请通过声明式配置修改通知偏好" };
+    const routing = this.routing({});
+    if ("error" in routing) return routing;
+    const options = [{ value: "in_app", label: "Web" }, ...routing.channels.filter(channel => channel.ready && channel.receiving).map(channel => ({ value: channel.name, label: channel.name }))];
+    return { version: 1, sections: [{ id: "delivery", title: "通知偏好", fields: [
+      { key: "daily-cap", kind: "number", label: "每日通知上限", min: 0, max: 50, step: 1, required: true },
+      { key: "timezone", kind: "string", label: "时区", required: true },
+      { key: "digest-at", kind: "string", label: "摘要时间", placeholder: "09:00", required: true },
+      { key: "quiet-start", kind: "string", label: "免打扰开始", placeholder: "23:00" },
+      { key: "quiet-end", kind: "string", label: "免打扰结束", placeholder: "08:00" },
+    ] }, { id: "routing", title: "发送渠道", fields: [{ key: "primaryChannel", kind: "select", label: "默认渠道", options }],
+      banners: [{ tone: routing.approvalsAllowed ? "success" : "info", text: routing.approvalsAllowed ? "渠道已获审批权限" : "未授予渠道审批权限" }] }],
+      values: { ...settingsForm(settings), "daily-cap": settings.dailyCap, primaryChannel: routing.primary } };
   }
-  private saveSettings(settings: Settings, now: Date) {
-    this.store.set("settings", JSON.stringify(settings));
-    this.store.set("settings_at", String(now.getTime()));
-    return { settings };
-  }
-  private uiSettings(args: Args, now: Date) {
-    if (args.form !== undefined) {
-      const settings = parseSettingsForm(args.form);
-      if (!settings || !validSettings(settings)) return { error: "invalid", message: "通知设置无效，请检查每日上限、时区和时间" };
-      this.saveSettings(settings, now);
-    }
-    const settings = this.store.settings();
+  private uiSettings(args: Args) {
+    const settings = args.form === undefined ? this.store.settings() : parseSettingsForm(args.form);
+    if (!settings || !validSettings(settings)) return { error: "invalid", message: "通知设置无效，请检查每日上限、时区和时间" };
     return { settings, form: settingsForm(settings) };
   }
   private insertImported(raw: ImportedArgs, leased: boolean) {
@@ -675,7 +647,7 @@ class NotifyRuntime {
   handle(tool: string, args: Args, caller: Caller, now: Date) {
     const handlers: Record<string, () => unknown> = {
       send: () => this.send(args, caller, now), lifecycle: () => this.lifecycle(args, caller, now), approval: () => this.approval(args, caller, now), withdraw: () => this.withdraw(args, now), channel: () => this.channel(args, caller), routing: () => this.routing(args), 'approval-access': () => this.approvalAccess(args, caller), list: () => this.list(args),
-      "ui-settings": () => this.uiSettings(args, now), settings: () => this.settings(args, now), counts: () => this.counts(), status: () => this.status(now), feedback: () => this.feedback(args), retry: () => this.retry(args, now), configure: () => this.configure(args), import: () => this.importRows(args),
+      "ui-settings": () => this.uiSettings(args), settings: () => this.settings(args), counts: () => this.counts(), status: () => this.status(now), feedback: () => this.feedback(args), retry: () => this.retry(args, now), import: () => this.importRows(args),
     };
     if (!Object.hasOwn(handlers, tool)) throw new Error(`Unknown tool ${tool}`);
     return handlers[tool]!();

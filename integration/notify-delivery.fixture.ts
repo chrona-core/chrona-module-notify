@@ -77,8 +77,10 @@ export async function notifyDeliveryFixture(now: Date, publicUrl: string | null 
     get notify() { return notify; },
     directory, received, receiptReads, receipts, held, routing, allowReceiving, close,
     restart() {
+      const settings = store.settings();
       store.close();
       store = openStore(dir);
+      store.applySettings(settings);
       notify = create();
     },
     send(key: string, at: Date, { title = key, responds = false } = {}) {

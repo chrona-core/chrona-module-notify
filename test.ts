@@ -73,6 +73,9 @@ try {
       if (proofUnavailable) throw Error("Original route offline");
       return proof;
     } } });
+  const register = (digest: string) => module.send({ trigger: { kind: 'register', id: 'register', firedAt: now() }, now: now(),
+    params: { 'daily-cap': 5, timezone: 'UTC', 'digest-at': digest, 'quiet-start': '', 'quiet-end': '' } });
+  assert.equal((await register('00:00')).error, undefined);
   // Hold the startup directory refresh open: counts must complete independently, without another directory call.
   await until(() => startupDirectoryEntered);
   const beforeCounts = directoryCalls();
@@ -99,7 +102,7 @@ try {
   assert.deepEqual((await tool("activity", { module: "missing" })).result.result, { items: [], before: null });
   assert.deepEqual((await tool("activity", { before: records[0]!.at })).result.result, { items: [], before: null });
   // Explicit preferences in the fixture only; existing settings and their timestamps stay untouched.
-  assert.deepEqual((await tool("settings", { settings: JSON.stringify({ dailyCap: 5, quietHours: null, timezone: "UTC", digestAt: "00:00" }) })).result.result.settings,
+  assert.deepEqual((await tool("settings", {})).result.result.settings,
     { dailyCap: 5, quietHours: null, timezone: "UTC", digestAt: "00:00" });
   // Without a ready chat channel a notification is recorded for the web.
   const first = await tool("send", { key: "k1", level: "now", title: "Hello", body: "World" });
@@ -176,7 +179,7 @@ try {
   assert.deepEqual((await tool("withdraw", { key: "gone" })).result.result, { withdrawn: true });
   assert.equal((await tool("send", { key: "gone", level: "now", title: "Late", body: "Body" })).result.result.duplicate, true);
   assert.equal((await tool("feedback", { id: "missing", feedback: "useful" })).result.result.error, "not_found");
-  assert.equal((await tool("configure", { "daily-cap": 3, timezone: "Nowhere/Invalid", "digest-at": "09:00", at: now() })).result.result.error, "invalid");
+  assert.ok((await register('99:99')).error);
   assert.equal((await tool("import", { rows: "not json" })).result.result.error, "invalid");
   const status = (await tool("status", {})).result.result;
   // Replies to the user (responds) do not count against the proactive daily budget.
@@ -189,7 +192,7 @@ try {
   const route = (await tool('routing', {}, owner)).result.result.channels.find((channel: { name: string }) => channel.name === original.channel);
   await tool('routing', { receiveChannel: original.channel, allowReceiving: true, receiveRevision: route.receiveRevision }, owner);
   const configured = { dailyCap: 5, quietHours: null, timezone: 'UTC', digestAt: '23:59' };
-  await tool('settings', { settings: JSON.stringify(configured) });
+  assert.equal((await register(configured.digestAt)).error, undefined);
   const empty = { receipt: null, acceptedAt: null, reply: null, coveredThrough: null };
   const follow = async (key: string, caller: unknown = mind) => (await tool('follow-up-status', { key }, caller)).result.result;
   for (const status of ['sent', 'uncertain'] as const) {

@@ -96,7 +96,7 @@ try {
   store = openStore(await fresh("budget")); h = harness(store);
   try {
     await ready(h);
-    h.handle("configure", { "daily-cap": 0, timezone: "Asia/Shanghai", "digest-at": "09:00", at: noon.toISOString() });
+    store.applySettings({ dailyCap: 0, timezone: "Asia/Shanghai", digestAt: "09:00", quietHours: null });
     const folded = h.handle("send", message("fold-md", { format: "markdown" }));
     h.handle("send", message("fold-text"));
     assert.equal(folded.status, "folded");
@@ -108,7 +108,7 @@ try {
     assert.ok(store.byId(folded.id)!.digest_id);
     const web = h.handle("send", message("web", { format: "markdown", level: "web" }));
     await h.notify.tick(nextDay); assert.equal(h.calls.length, 1); assert.equal(store.byId(web.id)!.channel, "in_app");
-    h.handle("configure", { "daily-cap": 5, timezone: "Asia/Shanghai", "digest-at": "09:00", "quiet-start": "23:00", "quiet-end": "08:00", at: nextDay.toISOString() });
+    store.applySettings({ dailyCap: 5, timezone: "Asia/Shanghai", digestAt: "09:00", quietHours: { start: "23:00", end: "08:00" } });
     const quiet = new Date("2026-10-22T16:00:00Z");
     assert.equal(h.handle("send", message("quiet", { format: "markdown" }), quiet).status, "folded");
     const reply = h.handle("send", message("reply", { format: "markdown", responds: true }), quiet);
@@ -151,7 +151,7 @@ try {
   store = openStore(legacyDir); h = harness(store);
   try {
     const { format, ...after } = store.byKey("legacy")!;
-    assert.equal(format, "text"); assert.deepEqual(after, before); assert.equal(store.settings().dailyCap, 7);
+    assert.equal(format, "text"); assert.deepEqual(after, before); assert.equal(JSON.parse(store.get("settings")!).dailyCap, 7);
     // Legacy readiness survives migration but is not a channel registration.
     assert.equal(h.handle("status", {}).chat.bound, false);
     await ready(h);
@@ -189,8 +189,9 @@ try {
       "activity.facts": () => ({ revision: "test", facts: [] }), "activity.withdrawals": () => ({ withdrawn: [] }),
     } });
     mod = await start();
+    const params = { 'daily-cap': 5, timezone: 'UTC', 'digest-at': '09:00', 'quiet-start': '', 'quiet-end': '' };
     let n = 0;
-    const tool = (id: string, args: Record<string, unknown>) => mod!.send({ trigger: { kind: "tool", id, args, firedAt: new Date(noon.getTime() + n++ * 1000).toISOString(), caller: id === "routing" ? { kind: 'owner', via: null } : id === "channel" ? channelOwner : kernel }, now: noon.toISOString(), params: {} });
+    const tool = (id: string, args: Record<string, unknown>) => mod!.send({ trigger: { kind: "tool", id, args, firedAt: new Date(noon.getTime() + n++ * 1000).toISOString(), caller: id === "routing" ? { kind: 'owner', via: null } : id === "channel" ? channelOwner : kernel }, now: noon.toISOString(), params });
     assert.equal((await tool("send", message("sdk-bad", { format: "html" }))).result!.result.error, "invalid");
     assert.deepEqual((await tool("channel", { channel: "chrona_qqbot", tool: "deliver", callbackId: "sdk-mounted-delivery", ready: true, at: noon.toISOString() })).result!.result, { ready: true });
     const routing = await tool('routing', {});
@@ -211,7 +212,7 @@ try {
     } finally { persisted.close(); }
     await mod.stop(); mod = await start();
     assert.equal((await tool("list", {})).result!.result.items.find((r: any) => r.id === id).format, "markdown");
-    await mod.send({ trigger: { kind: "call_result", id: "call", firedAt: noon.toISOString(), callId: callId, target: "qq.deliver", key: call.key, status: "succeeded", output: { outcome: "accepted", receiptRef: "stub-only" } }, now: noon.toISOString(), params: {} });
+    await mod.send({ trigger: { kind: "call_result", id: "call", firedAt: noon.toISOString(), callId: callId, target: "qq.deliver", key: call.key, status: "succeeded", output: { outcome: "accepted", receiptRef: "stub-only" } }, now: noon.toISOString(), params });
     assert.equal((await tool("list", {})).result!.result.items.find((r: any) => r.id === id).status, "sent");
   } finally { if (mod) await mod.stop(); process.env.CHRONA_DATA = previousData; }
 } finally { await rm(root, { recursive: true, force: true }); }

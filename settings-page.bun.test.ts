@@ -17,7 +17,7 @@ type SettingsView = { settings: Settings; form: ReturnType<typeof settingsForm> 
 const parsed = moduleManifestSchema.parse(manifest);
 test("Notify settings page validates against its real owner tools", () => {
   expect(parsed.uses).not.toContain("web.page-set");
-  expect(parsed.tools.find(tool => tool.name === "settings")!.parameters.properties.action).toMatchObject({ enum: ["read", "write"] });
+  expect(parsed.tools.find(tool => tool.name === "settings")!.parameters.properties.action).toMatchObject({ enum: ["read", "write", "validate"] });
   for (const name of ["settings", "ui-settings", "counts"]) expect(parsed.tools.find(tool => tool.name === name)!.visibility).toEqual(["owner"]);
   expect(parsed.tools.find(tool => tool.name === "status")!.visibility).toContain("owner");
   const counts = parsed.tools.find(tool => tool.name === "counts")!;
@@ -26,7 +26,7 @@ test("Notify settings page validates against its real owner tools", () => {
   expect(counts.parameters).toEqual({ type: "object", properties: {}, required: [] });
   expect(counts.output).toEqual({ type: "object", properties: { queued: { type: "integer" }, failed: { type: "integer" } }, required: ["queued", "failed"], additionalProperties: false });
 });
-test("routed Web owner reads and saves Notify form, rejects invalid inputs, and retains owner guards", async () => {
+test("routed Web owner reads and validates Notify form without saving, rejects invalid inputs, and retains owner guards", async () => {
   const f = await agentContextFixture();
   const owner = { ...kernelOrigin(f.workspaceId), caller: { kind: "owner" as const, via: null } };
   try {
@@ -52,8 +52,8 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     for (const invalid of [{ "daily-cap": "" }, { "daily-cap": "1.5" }, { "daily-cap": "51" }, { timezone: "invalid/timezone" }, { "digest-at": "25:00" }, { "quiet-start": "22:00" }]) {
       expect((await callSync(f.ports, owner, "web.notify-settings", { form: { ...form, ...invalid } })).output).toMatchObject({ error: "invalid" });
     }
-    expect((await callSync(f.ports, owner, "notify.ui-settings", {})).output).toEqual(saved);
-    expect((await callSync(f.ports, owner, "notify.settings", {})).output).toEqual({ settings: saved.settings });
+    expect((await callSync(f.ports, owner, "notify.ui-settings", {})).output).toEqual(view);
+    expect((await callSync(f.ports, owner, "notify.settings", {})).output).toEqual({ settings: view.settings });
     const transport = await f.ports.db.module.create({ data: { workspaceId: f.workspaceId, name: 'transport', status: 'active' } });
     const transportManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: 'transport', entry: 'index.ts', tests: ['test.ts'], effects: [], uses: ['notify.channel', 'notify.approval-decision', 'module-callback.mount'], tools: [{
       name: 'deliver', description: 'Fixture delivery', visibility: ['modules'], parameters: {
@@ -130,8 +130,7 @@ test("routed Web owner reads and saves Notify form, rejects invalid inputs, and 
     const chatManifest = moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: 'chat', entry: 'index.ts', tests: ['test.ts'], effects: [], keepAlive: true, uses: ['notify.routing'] });
     const chatHash = await installTestModuleVersion(f.ports, chat, chatManifest, 'notify-retry-chat');
     const principal = { workspaceId: f.workspaceId, ownerId: 'owner', caller: { kind: 'module' as const, moduleId: chat.id, hash: chatHash } };
-    const { contextId } = await admitContextPrimitive(f.ports, principal, 'context', { requestKey: 'notify-retry-chat' }) as { contextId: string };
-    await admitContextPrimitive(f.ports, principal, 'run', { requestKey: 'notify-retry-run', contextId,
+    await admitContextPrimitive(f.ports, principal, 'run', { requestKey: 'notify-retry-run',
       lane: 'background', prompt: 'Request channel access again', tools: ['notify.routing'], attachments: [] });
     const run = (await createRuns(f.ports, f.workspaceId).claimNext('background'))!;
     const runTools = (await contextRunTools(f.ports, run))!;

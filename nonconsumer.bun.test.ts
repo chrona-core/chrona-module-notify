@@ -45,7 +45,7 @@ async function fixture() {
   const { channels } = notify.handle('routing', {}, sender, morning) as { channels: { receiveRevision: string }[] };
   notify.handle('routing', { receiveChannel: 'transport', allowReceiving: true, receiveRevision: channels[0]!.receiveRevision }, sender, morning);
   expect(notify.handle('routing', { primary: 'transport' }, { kind: 'owner', via: null }, morning)).toMatchObject({ primary: 'transport' });
-  store.set("settings", JSON.stringify({ dailyCap: 100, timezone: "UTC", digestAt: "09:00", quietHours: null }));
+  store.applySettings({ dailyCap: 100, timezone: "UTC", digestAt: "09:00", quietHours: null });
   const send = (key: string, level = "now", at = morning) => notify.handle("send", { key, title: key, body: `Body ${key}`, level, responds: level === "now" }, moduleCaller, at);
   return { store, notify, create, calls, statuses, send,
     rejectDigests(value: boolean) { rejectDigest = value; }, pendingDigests(value: boolean) { pendingDigest = value; },
@@ -160,7 +160,7 @@ test("[NOTIFY-008] a digest deferred across a date rollover retains the original
   const date = (value: string) => new Date(`2026-11-${value}:00.000Z`);
   const owner = { kind: "owner", via: null } as const;
   const settings = { dailyCap: 10, timezone: "UTC", digestAt: "23:30", quietHours: { start: "23:00", end: "23:45" } };
-  expect(f.notify.handle("settings", { settings: JSON.stringify(settings) }, owner, morning)).toEqual({ settings });
+  f.store.applySettings(settings);
   const first = f.send("previous-day", "digest", date("08T22:59"));
   const second = f.send("at-cutoff", "digest", date("08T23:30"));
   expect(first).toMatchObject({ status: "folded" });

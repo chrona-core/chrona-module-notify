@@ -11,6 +11,8 @@ export const moduleConfig = {
   "description": "Tells the user things: budget (daily cap, quiet hours, digest), channel and recipient choice, delivery through registered channel modules.",
   "entry": "index.ts",
   "keepAlive": true,
+  "register": true,
+  "requires": { "kernel.lifecycle": "^1.1.0" },
   "effects": [],
   "admin": true,
   "uses": [
@@ -26,7 +28,7 @@ export const moduleConfig = {
     {
       "name": "settings",
       "agentTool": false,
-      "description": "Read or update this notification app's private budget, quiet hours, timezone and digest time. Optional settings is a complete JSON settings object.",
+      "description": "Read or validate declared notification preferences; bind the default authorized channel.",
       "visibility": [
         "owner"
       ],
@@ -129,14 +131,12 @@ export const moduleConfig = {
       "parameters": {
         "type": "object",
         "properties": {
-          "settings": {
-            "type": "string"
-          },
           "action": {
             "type": "string",
             "enum": [
               "read",
-              "write"
+              "write",
+              "validate"
             ]
           },
           "values": {
@@ -150,7 +150,7 @@ export const moduleConfig = {
     {
       "name": "ui-settings",
       "agentTool": false,
-      "description": "Read or save notification preferences from string form fields; uses the same owner authority and validation as settings.",
+      "description": "Read or validate notification preferences from string form fields; uses the same owner authority and validation as settings.",
       "visibility": [
         "owner"
       ],

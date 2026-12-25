@@ -15,10 +15,11 @@ async function fixture() {
   const create = () => createNotify({ store, publicUrl: null, listModules: async () => [], enqueue: async () => { throw new Error("No external channel"); }, status: async () => { throw new Error("No pending delivery"); } });
   return { store, now, create, notify: create() };
 }
-test("notification preferences persist privately and reject malformed changes without publishing facts", async () => {
+test("[NOTIFY-001] notification preferences stay in memory and reject malformed changes without publishing facts", async () => {
   const { store, notify, now, create } = await fixture(), caller = { kind: "owner" as const, via: null };
   const settings = { dailyCap: 8, timezone: "UTC", digestAt: "18:30", quietHours: null };
-  expect(notify.handle("settings", { settings: JSON.stringify(settings) }, caller, now)).toEqual({ settings });
+  store.applySettings(settings);
+  expect(store.get('settings')).toBeNull();
   expect(create().handle("settings", {}, caller, now)).toEqual({ settings });
   for (const value of ["{", JSON.stringify({ ...settings, timezone: "invalid/zone" }), JSON.stringify({ ...settings, dailyCap: -1 }), JSON.stringify({ ...settings, quietHours: { start: "25:00", end: "08:00" } }), JSON.stringify({ ...settings, arbitrary: true })]) {
     expect(notify.handle("settings", { settings: value }, caller, now)).toMatchObject({ error: "invalid" });
@@ -44,7 +45,7 @@ test("[NOTIFY-023] each question and approval has an independent destination", a
 });
 test("Notify renders structural runtime facts and chooses alert and activation policy locally", async () => {
   const { store, notify, now } = await fixture();
-  notify.handle("settings", { settings: JSON.stringify({ dailyCap: 0, timezone: "UTC", digestAt: "18:00", quietHours: null }) }, { kind: "owner", via: null }, now);
+  store.applySettings({ dailyCap: 0, timezone: "UTC", digestAt: "18:00", quietHours: null });
   const facts: Fact[] = [
     { id: "input", at: now.toISOString(), type: "notice", data: { key: "provider:run-a", kind: "provider-input-required", run: "run-a", session: "session-a" } },
     { id: "activation", at: now.toISOString(), type: "lifecycle", data: { key: "activation", module: "module-a", fact: { kind: "module-activated", app: "app-a", update: true, hash: "hash-a" } } },
@@ -147,7 +148,7 @@ for (const late of [false, true]) test(`consumed withdrawal survives switching b
 });
 for (const recovery of ["2026-11-08T23:00:00Z", "2026-11-09T12:00:00Z"]) test(`backlog budgets use recovery time ${recovery}, not source time`, async () => {
   const { store, notify, now } = await fixture(), fact = notice("backlog");
-  notify.handle("configure", { "daily-cap": 1, timezone: "UTC", "digest-at": "18:00", "quiet-start": "22:00", "quiet-end": "08:00", at: now.toISOString() }, { kind: "kernel" }, now);
+  store.applySettings({ dailyCap: 1, timezone: 'UTC', digestAt: '18:00', quietHours: { start: '22:00', end: '08:00' } });
   const recovered = new Date(recovery);
   notify.handle("send", { key: "already-today", title: "已用限额", body: "正文", level: "now" }, { kind: "kernel" }, recovered);
   let accepted = false;

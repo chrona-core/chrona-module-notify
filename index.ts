@@ -1,7 +1,8 @@
 import { applicationCall, chrona, ModelError, on, readItems } from "chrona";
 import { storage } from "chrona/storage";
+import { preferences, settingsForm } from "./settings-form";
 import { openStore } from "./store";
-import { createNotify, type Caller, type CallResult } from "./notify";
+import { createNotify, type CallResult } from "./notify";
 import { activityView } from "./activity";
 import { callbackReady, type Mount } from "./registry";
 import { tickNotify } from "./facts";
@@ -29,6 +30,7 @@ const notify = createNotify({ store, publicUrl: process.env.CHRONA_PUBLIC_URL ??
 // Deliveries run beside events; one pass at a time.
 let busy = false, again = false;
 async function tick() {
+  if (!schedule) return;
   if (busy) { again = true; return; }
   busy = true;
   try {
@@ -39,7 +41,8 @@ async function tick() {
   } catch (error) { console.error(JSON.stringify({ component: "notify", event: "tick_failed", error: String(error).slice(0, 500) })); }
   finally { busy = false; }
 }
-on("tool", async (event: { id: string; args: Record<string, unknown>; caller?: Caller; now: string }) => {
+on("tool", async event => {
+  if (!schedule) configure(event.params);
   const caller = event.caller ?? { kind: 'kernel' as const };
   if (event.id === "receipt-status") return { result: notify.receiptStatus(event.args, caller) };
   if (event.id === "activity") return { result: await activityView((target, args) => applicationCall(target, args), event.args) };
@@ -104,5 +107,20 @@ on("call_result", async (event: CallResult & { target?: unknown }) => {
   else notify.result(event, new Date());
   return {};
 });
-setInterval(() => void tick(), 15_000);
-void tick();
+let schedule: ReturnType<typeof setInterval> | undefined;
+on("register", ({ params }) => configure(params));
+function configure(params: Record<string, unknown>) {
+  const next = preferences(params);
+  if (!next) throw new ModelError("invalid", "通知设置无效，请检查每日上限、时区和时间");
+  const legacy = store.get("settings");
+  if (legacy !== null) {
+    if (JSON.stringify(settingsForm(JSON.parse(legacy))) !== JSON.stringify(settingsForm(next))) {
+      throw new ModelError("conflict", "请先运行 export-settings.ts 导出原通知偏好。");
+    }
+    store.db.exec("DELETE FROM kv WHERE key IN ('settings','settings_at')");
+  }
+  store.applySettings(next);
+  schedule ??= setInterval(() => void tick(), 15_000);
+  void tick();
+  return {};
+}

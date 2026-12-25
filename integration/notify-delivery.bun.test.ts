@@ -9,7 +9,8 @@ const at = new Date("2026-11-01T05:30:00Z");
 
 function configure(fixture: Awaited<ReturnType<typeof notifyDeliveryFixture>>, now: Date, patch: Partial<Settings> = {}) {
   const value = { ...settings, ...patch };
-  expect(fixture.notify.handle("settings", { settings: JSON.stringify(value) }, kernel, now)).toEqual({ settings: value });
+  fixture.store.applySettings(value);
+  expect(fixture.store.settings()).toEqual(value);
 }
 
 test('[NOTIFY-023] the transport receives absolute question and Chat links once', async () => {

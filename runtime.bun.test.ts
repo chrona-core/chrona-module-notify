@@ -114,7 +114,7 @@ test("[NOTIFY-022] receipt-status reads current delivery status only for the sen
     }
     const routed = async (caller: Caller) => (await module!.send({
       trigger: { kind: "tool", id: "receipt-status", args: { key, id }, caller, firedAt: at.toISOString() },
-      now: at.toISOString(), params: {},
+      now: at.toISOString(), params: { "daily-cap": 5, timezone: "UTC", "digest-at": "09:00", "quiet-start": "", "quiet-end": "" },
     })).result?.result;
     expect(await routed(owner)).toEqual({ id, status: "sent", sentAt: at.toISOString(), lastError: null });
     expect(await routed(other)).toEqual(missing);
@@ -131,7 +131,7 @@ test("[NOTIFY-002] generic settings offer eligible channels and preserve the sav
   const user = { kind: "owner", via: null } as const;
   const settings = (args: Record<string, unknown>) => notify.handle("settings", args, user, at);
   const read = () => settings({ action: "read" });
-  const write = (values: unknown) => settings({ action: "write", values });
+  const validate = (values: unknown) => settings({ action: "validate", values });
   const route = (args: Record<string, unknown>) => notify.handle("routing", args, user, at);
   const channel = (ready: boolean) => notify.handle("channel", {
     channel: "transport", binding: "fixture", tool: "deliver", callbackId: "transport-mounted", ready, approvalCapable: true, at: at.toISOString(),
@@ -149,10 +149,15 @@ test("[NOTIFY-002] generic settings offer eligible channels and preserve the sav
     const current = route({}) as { channels: { receiveRevision: string }[] };
     route({ receiveChannel: "transport", allowReceiving: true, receiveRevision: current.channels[0]?.receiveRevision });
     expect(read()).toMatchObject({ sections: [{ id: "delivery" }, routing([web, transport])] });
-    const saved = write({ "daily-cap": 0, timezone: "UTC", "digest-at": "10:30", primaryChannel: "transport" });
+    const patch = { "daily-cap": 0, timezone: "UTC", "digest-at": "10:30" };
+    expect(validate(patch)).toMatchObject({ values: patch });
+    expect(settings({ action: "write", values: patch })).toMatchObject({ error: "invalid" });
+    expect(store.settings().dailyCap).toBe(5);
+    store.applySettings({ ...store.settings(), dailyCap: 0, timezone: "UTC", digestAt: "10:30" });
+    const saved = settings({ action: "write", values: { primaryChannel: "transport" } });
     expect(saved).toMatchObject({ values: { "daily-cap": 0, timezone: "UTC", "digest-at": "10:30", primaryChannel: "transport" } });
     for (const values of [null, { "daily-cap": 51 }, { "digest-at": "25:00" }, { "daily-cap": 1, primaryChannel: "missing" }]) {
-      expect(write(values)).toMatchObject({ error: "invalid" });
+      expect(validate(values)).toMatchObject({ error: "invalid" });
       expect(read()).toEqual(saved);
     }
     channel(false);
@@ -238,7 +243,7 @@ test("[NOTIFY-015] ambiguous or missing approval references and a revoked channe
     const now = new Date().toISOString();
     const user = { kind: "owner", via: null };
     const tool = async (id: string, args: Record<string, unknown>, caller: unknown = user) =>
-      (await module!.send({ trigger: { kind: "tool", id, firedAt: now, args, caller }, now, params: {} })).result?.result;
+      (await module!.send({ trigger: { kind: "tool", id, firedAt: now, args, caller }, now, params: { "daily-cap": 5, timezone: "UTC", "digest-at": "09:00", "quiet-start": "", "quiet-end": "" } })).result?.result;
     const channel = { channel: "transport", binding: "bound-account" };
     expect(await tool("channel", { ...channel, tool: "deliver", callbackId: "mounted-delivery", ready: true, approvalCapable: true, at: now }, owner)).toEqual({ ready: true });
     const { channels } = await tool("routing", {}) as { channels: { receiveRevision: string }[] };

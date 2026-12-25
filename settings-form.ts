@@ -1,4 +1,4 @@
-import { parseDailyCap, type Settings } from "./budget";
+import { validSettings, parseDailyCap, type Settings } from "./budget";
 
 export function settingsForm(settings: Settings) {
   return { "daily-cap": String(settings.dailyCap), timezone: settings.timezone, "digest-at": settings.digestAt,
@@ -14,4 +14,9 @@ export function parseSettingsForm(raw: unknown): Settings | null {
   const start = values["quiet-start"].trim(), end = values["quiet-end"].trim();
   if (dailyCap === null || Boolean(start) !== Boolean(end)) return null;
   return { dailyCap, timezone: values.timezone.trim(), digestAt: values["digest-at"].trim(), quietHours: start && end ? { start, end } : null };
+}
+
+export function preferences(values: Record<string, unknown>) {
+  const parsed = parseSettingsForm({ ...values, 'daily-cap': String(values['daily-cap']) });
+  return parsed && validSettings(parsed) ? parsed : null;
 }
