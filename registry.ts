@@ -1,7 +1,7 @@
 export type ModuleIdentity = { id: string; name: string; status: string; activeHash: string | null };
 export type Mount = { moduleId: string; hash: string; tool: string; input: Record<string, unknown>; output: unknown; readOnly: boolean };
 
-type OutcomeSchema = { type?: unknown; anyOf?: OutcomeSchema[]; properties?: Partial<Record<string, { type?: unknown; const?: unknown }>>; required?: string[] };
+type OutcomeSchema = { type?: unknown; anyOf?: OutcomeSchema[]; properties?: Partial<Record<string, { type?: unknown; const?: unknown; anyOf?: { type?: unknown }[] }>>; required?: string[] };
 function deliveryContract(value: unknown) {
   if (!value || typeof value !== "object") return false;
   const schema = value as OutcomeSchema, variants = schema.anyOf ?? [schema];
@@ -15,8 +15,8 @@ function deliveryVariant(variant: OutcomeSchema) {
 }
 function deliveryProperties(properties: OutcomeSchema["properties"], outcome: unknown) {
   if (outcome === "accepted") {
-    const type = properties?.receiptRef?.type;
-    return receiptType(type);
+    const receipt = properties?.receiptRef;
+    return receiptType(receipt?.type ?? receipt?.anyOf?.map(branch => branch.type));
   }
   return properties?.error?.type === "string" && (outcome !== "rejected" || properties.retryable?.type === "boolean");
 }

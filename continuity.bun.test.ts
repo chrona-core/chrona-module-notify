@@ -3,8 +3,8 @@ import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createScriptSandbox } from "../Chrona/packages/host/src/runtime/script-sandbox";
 import { openStore } from "./test-storage";
-import { storageConfig } from "./storage.config";
 const codeDir = join(import.meta.dir, "../release/notify");
+const storageConfig = (await Bun.file(join(codeDir, "module.json")).json()).storage;
 
 const now = "2026-10-21T04:00:00.000Z";
 test.each([false, true])("[NOTIFY-017] Notify author tests preserve storage and pass repeatedly (existing preferences and fixtures: %s)", async existing => {

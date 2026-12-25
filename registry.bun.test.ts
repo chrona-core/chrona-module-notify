@@ -21,6 +21,10 @@ test("[NOTIFY-024] delivery requires the registering module's own mounted tool a
   const owner = { moduleId: "id", hash: "code" };
   const mount = { ...owner, tool: "deliver", input, output, readOnly: false };
   expect(callbackReady(mount, owner, "deliver")).toBe(true);
+  for (const type of ["null", "number"]) {
+    const receiptRef = { anyOf: [{ type: "string" }, { type }] };
+    expect(ready(input, { ...output, properties: { ...output.properties, receiptRef } })).toBe(type === "null");
+  }
   expect(callbackReady(mount, { ...owner, moduleId: "other" }, "deliver")).toBe(false);
   expect(callbackReady(mount, { ...owner, hash: "old" }, "deliver")).toBe(false);
   expect(callbackReady(mount, owner, "wrong-tool")).toBe(false);

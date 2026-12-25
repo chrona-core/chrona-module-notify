@@ -1,1526 +1,376 @@
-export const moduleConfig = {
-  "manifestVersion": 1,
-  "version": "0.1.0",
-  "provides": {
-    "delivery": "1.0.0"
+import { defineModule } from "chrona";
+import { z } from "zod";
+
+export default defineModule({
+  name: "notify",
+  version: "0.1.0",
+  description: "Tells the user things: budget (daily cap, quiet hours, digest), channel and recipient choice, delivery through registered channel modules.",
+
+  provides: { delivery: "1.0.0" },
+
+  dependencies: { "mind.memory": { version: "^1.0.0", optional: true, feature: "记忆跟进授权", uses: ["mind.follow-up-authorized"] } },
+
+  runtime: { keepAlive: true, register: true },
+
+  permissions: {
+    admin: true,
+    uses: [
+      "approvals.*",
+      "activity.*",
+      "modules.list",
+      "module-callback.describe",
+      "module-callback.enqueue",
+      "module-callback.invoke",
+    ],
   },
-  "optional": {
-    "mind.memory": "^1.0.0"
+
+  data: { schema: 2, migrate: "migrate.ts", storage: { notifications: { kind: "sqlite" } } },
+
+  settings: {
+    "daily-cap": { title: "每日通知上限", schema: z.number().min(0).max(50).default(5), apply: "reload" },
+    timezone: { title: "时区", schema: z.string().default("Asia/Shanghai"), apply: "reload" },
+    "digest-at": { title: "摘要时间", schema: z.string().default("09:00"), apply: "reload" },
+    "quiet-start": { title: "免打扰开始", schema: z.string().default("23:00"), apply: "reload" },
+    "quiet-end": { title: "免打扰结束", schema: z.string().default("08:00"), apply: "reload" },
   },
-  "name": "notify",
-  "description": "Tells the user things: budget (daily cap, quiet hours, digest), channel and recipient choice, delivery through registered channel modules.",
-  "entry": "index.ts",
-  "keepAlive": true,
-  "register": true,
-  "requires": { "kernel.lifecycle": "^1.1.0" },
-  "effects": [],
-  "admin": true,
-  "uses": [
-    "approvals.*",
-    "activity.*",
-    "mind.follow-up-authorized",
-    "modules.list",
-    "module-callback.describe",
-    "module-callback.enqueue",
-    "module-callback.invoke"
-  ],
-  "tools": [
-    {
-      "name": "settings",
-      "agentTool": false,
-      "description": "Read or validate declared notification preferences; bind the default authorized channel.",
-      "visibility": [
-        "owner"
-      ],
-      "idempotent": true,
-      "output": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "const": 1
-              },
-              "sections": {
-                "type": "array",
-                "items": {
-                  "type": "object"
-                }
-              },
-              "values": {
-                "type": "object"
-              }
-            },
-            "required": [
-              "version",
-              "sections",
-              "values"
-            ]
-          },
-          {
-            "type": "object",
-            "properties": {
-              "settings": {
-                "type": "object",
-                "properties": {
-                  "dailyCap": {
-                    "type": "integer"
-                  },
-                  "timezone": {
-                    "type": "string"
-                  },
-                  "digestAt": {
-                    "type": "string"
-                  },
-                  "quietHours": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "start": {
-                            "type": "string"
-                          },
-                          "end": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "start",
-                          "end"
-                        ],
-                        "additionalProperties": false
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "dailyCap",
-                  "timezone",
-                  "digestAt",
-                  "quietHours"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "required": [
-              "settings"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "error": {
-                "const": "invalid"
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "error",
-              "message"
-            ],
-            "additionalProperties": false
-          }
-        ]
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "read",
-              "write",
-              "validate"
-            ]
-          },
-          "values": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": true
-          }
-        }
-      }
+
+  tools: {
+    settings: {
+      agent: "explicit",
+      description: "Read or validate declared notification preferences; bind the default authorized channel.",
+      idempotent: true,
+      input: z.strictObject({ action: z.enum(["read", "write", "validate"]).optional(), values: z.looseObject({}).optional() }),
+      output: z.union([
+        z.looseObject({ version: z.literal(1), sections: z.array(z.looseObject({})), values: z.looseObject({}) }),
+        z.strictObject({
+          settings: z.strictObject({
+            dailyCap: z.int(),
+            timezone: z.string(),
+            digestAt: z.string(),
+            quietHours: z.union([z.null(), z.strictObject({ start: z.string(), end: z.string() })]),
+          }),
+        }),
+        z.strictObject({ error: z.literal("invalid"), message: z.string() }),
+      ]),
     },
-    {
-      "name": "ui-settings",
-      "agentTool": false,
-      "description": "Read or validate notification preferences from string form fields; uses the same owner authority and validation as settings.",
-      "visibility": [
-        "owner"
-      ],
-      "idempotent": true,
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "form": {
-            "type": "object",
-            "properties": {
-              "daily-cap": {
-                "type": "string"
-              },
-              "timezone": {
-                "type": "string"
-              },
-              "digest-at": {
-                "type": "string"
-              },
-              "quiet-start": {
-                "type": "string"
-              },
-              "quiet-end": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "daily-cap",
-              "timezone",
-              "digest-at",
-              "quiet-start",
-              "quiet-end"
-            ],
-            "additionalProperties": false
-          }
-        }
-      },
-      "output": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "settings": {
-                "type": "object",
-                "properties": {
-                  "dailyCap": {
-                    "type": "integer"
-                  },
-                  "timezone": {
-                    "type": "string"
-                  },
-                  "digestAt": {
-                    "type": "string"
-                  },
-                  "quietHours": {
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "start": {
-                            "type": "string"
-                          },
-                          "end": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "start",
-                          "end"
-                        ],
-                        "additionalProperties": false
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "dailyCap",
-                  "timezone",
-                  "digestAt",
-                  "quietHours"
-                ],
-                "additionalProperties": false
-              },
-              "form": {
-                "type": "object",
-                "properties": {
-                  "daily-cap": {
-                    "type": "string"
-                  },
-                  "timezone": {
-                    "type": "string"
-                  },
-                  "digest-at": {
-                    "type": "string"
-                  },
-                  "quiet-start": {
-                    "type": "string"
-                  },
-                  "quiet-end": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "daily-cap",
-                  "timezone",
-                  "digest-at",
-                  "quiet-start",
-                  "quiet-end"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "required": [
-              "settings",
-              "form"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "error": {
-                "const": "invalid"
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "error",
-              "message"
-            ],
-            "additionalProperties": false
-          }
-        ]
-      }
+    "ui-settings": {
+      agent: "explicit",
+      description: "Read or validate notification preferences from string form fields; uses the same owner authority and validation as settings.",
+      idempotent: true,
+      input: z.strictObject({
+        form: z.strictObject({
+          "daily-cap": z.string(),
+          timezone: z.string(),
+          "digest-at": z.string(),
+          "quiet-start": z.string(),
+          "quiet-end": z.string(),
+        }).optional(),
+      }),
+      output: z.union([
+        z.strictObject({
+          settings: z.strictObject({
+            dailyCap: z.int(),
+            timezone: z.string(),
+            digestAt: z.string(),
+            quietHours: z.union([z.null(), z.strictObject({ start: z.string(), end: z.string() })]),
+          }),
+          form: z.strictObject({
+            "daily-cap": z.string(),
+            timezone: z.string(),
+            "digest-at": z.string(),
+            "quiet-start": z.string(),
+            "quiet-end": z.string(),
+          }),
+        }),
+        z.strictObject({ error: z.literal("invalid"), message: z.string() }),
+      ]),
     },
-    {
-      "name": "activity",
-      "contract": "delivery",
-      "agentTool": false,
-      "description": "User-facing activity history from governed audit facts; owns wording, grouping and scan policy.",
-      "visibility": [
-        "kernel",
-        "owner"
-      ],
-      "idempotent": true,
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "module": {
-            "type": "string"
-          },
-          "before": {
-            "type": "string"
-          },
-          "limit": {
-            "type": "number"
-          }
-        }
-      },
-      "output": {
-        "type": "object",
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "at": {
-                  "type": "string"
-                },
-                "kind": {
-                  "type": "string"
-                },
-                "module": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "text": {
-                  "type": "string"
-                },
-                "session": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "source": {
-                      "type": "string",
-                      "enum": [
-                        "reflect",
-                        "build"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "source"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "required": [
-                "id",
-                "at",
-                "kind",
-                "module",
-                "text"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "before": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items",
-          "before"
-        ],
-        "additionalProperties": false
-      }
+    activity: {
+      agent: "explicit",
+      contract: "delivery",
+      description: "User-facing activity history from governed audit facts; owns wording, grouping and scan policy.",
+      visibility: ["kernel", "owner"],
+      idempotent: true,
+      input: z.strictObject({ module: z.string().optional(), before: z.string().optional(), limit: z.number().optional() }),
+      output: z.strictObject({
+        items: z.array(z.strictObject({
+            id: z.string(),
+            at: z.string(),
+            kind: z.string(),
+            module: z.string().nullable(),
+            text: z.string(),
+            session: z.strictObject({ id: z.string(), source: z.enum(["reflect", "build"]) }).optional(),
+          })),
+        before: z.string().nullable(),
+      }),
     },
-    {
-      "name": "send",
-      "contract": "delivery",
-      "agentTool": false,
-      "policy": "ask",
-      "description": "Queue a notification for the user. The budget decides now, digest or web; a repeated key is dropped.",
-      "visibility": [
-        "modules",
-        "kernel"
-      ],
-      "idempotent": true,
-      "output": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "status": {
-                "type": "string"
-              },
-              "duplicate": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "id",
-              "status",
-              "duplicate"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "error": {
-                "enum": [
-                  "invalid",
-                  "unavailable"
-                ]
-              },
-              "reason": {
-                "enum": [
-                  "digest",
-                  "daily-cap",
-                  "quiet-hours",
-                  "web-only",
-                  "channel-unavailable"
-                ]
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "error",
-              "message"
-            ],
-            "additionalProperties": false
-          }
-        ]
-      },
-      "parameters": {
-        "type": "object",
-        "required": [
-          "key",
-          "level",
-          "title",
-          "body"
-        ],
-        "properties": {
-          "key": {
-            "type": "string",
-            "description": "Idempotency key, derived from what is being reported"
-          },
-          "level": {
-            "type": "string",
-            "enum": [
-              "now",
-              "digest",
-              "web"
-            ]
-          },
-          "title": {
-            "type": "string"
-          },
-          "body": {
-            "type": "string"
-          },
-          "format": {
-            "type": "string",
-            "enum": [
-              "text",
-              "markdown"
-            ],
-            "description": "Body format; omitted means text. Markdown body over 4000 or title over 200 UTF-16 code units is rejected, never truncated."
-          },
-          "module": {
-            "type": "string",
-            "description": "Chrona only: the app (module id) this is about"
-          },
-          "app": {
-            "type": "string",
-            "description": "Chrona only: the app's name"
-          },
-          "session": {
-            "type": "string",
-            "description": "Conversation to link to"
-          },
-          "approval": {
-            "type": "string",
-            "description": "Chrona only: open approval this asks about"
-          },
-          "scoped": {
-            "type": "boolean"
-          },
-          "urgent": {
-            "type": "boolean"
-          },
-          "responds": {
-            "type": "boolean",
-            "description": "Answers something the user asked: no cap or quiet hours"
-          },
-          "followUpSource": {
-            "type": "string"
-          },
-          "followUpHours": {
-            "type": "integer"
-          },
-          "recipient": {
-            "type": "string",
-            "description": "Channel recipient to pin the message to"
-          }
-        }
-      }
+    send: {
+      agent: "explicit",
+      contract: "delivery",
+      description: "Queue a notification for the user. The budget decides now, digest or web; a repeated key is dropped.",
+      visibility: ["modules", "kernel"],
+      idempotent: true,
+      policy: "ask",
+      input: z.strictObject({
+        key: z.string().describe("Idempotency key, derived from what is being reported"),
+        level: z.enum(["now", "digest", "web"]),
+        title: z.string(),
+        body: z.string(),
+        format: z.enum(["text", "markdown"]).describe("Body format; omitted means text. Markdown body over 4000 or title over 200 UTF-16 code units is rejected, never truncated.").optional(),
+        module: z.string().describe("Chrona only: the app (module id) this is about").optional(),
+        app: z.string().describe("Chrona only: the app's name").optional(),
+        session: z.string().describe("Conversation to link to").optional(),
+        approval: z.string().describe("Chrona only: open approval this asks about").optional(),
+        scoped: z.boolean().optional(),
+        urgent: z.boolean().optional(),
+        responds: z.boolean().describe("Answers something the user asked: no cap or quiet hours").optional(),
+        followUpSource: z.string().optional(),
+        followUpHours: z.int().optional(),
+        recipient: z.string().describe("Channel recipient to pin the message to").optional(),
+      }),
+      output: z.union([
+        z.strictObject({ id: z.string(), status: z.string(), duplicate: z.boolean() }),
+        z.strictObject({
+          error: z.enum(["invalid", "unavailable"]),
+          reason: z.enum(["digest", "daily-cap", "quiet-hours", "web-only", "channel-unavailable"]).optional(),
+          message: z.string(),
+        }),
+      ]),
     },
-    {
-      "name": "receipt-status",
-      "contract": "delivery",
-      "agentTool": false,
-      "description": "Read the current delivery status of the caller's notification by its original send key.",
-      "visibility": [
-        "modules"
-      ],
-      "readOnly": true,
-      "idempotent": true,
-      "retainInput": false,
-      "parameters": {
-        "type": "object",
-        "required": [
-          "key"
-        ],
-        "properties": {
-          "key": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          }
-        }
-      },
-      "output": {
-        "type": "object",
-        "required": [
-          "id",
-          "status",
-          "sentAt",
-          "lastError"
-        ],
-        "properties": {
-          "id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "status": {
-            "type": "string"
-          },
-          "sentAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "lastError": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "additionalProperties": false
-      }
+    "receipt-status": {
+      agent: "explicit",
+      contract: "delivery",
+      description: "Read the current delivery status of the caller's notification by its original send key.",
+      visibility: ["modules"],
+      idempotent: true,
+      readOnly: true,
+      retainInput: false,
+      input: z.strictObject({ key: z.string(), id: z.string().optional() }),
+      output: z.strictObject({
+        id: z.string().nullable(),
+        status: z.string(),
+        sentAt: z.string().nullable(),
+        lastError: z.string().nullable(),
+      }),
     },
-    {
-      "name": "channel",
-      "contract": "delivery",
-      "agentCallable": false,
-      "agentTool": false,
-      "description": "Register the caller's mounted delivery and optional status callbacks. Channel names belong to the registering module.",
-      "visibility": [
-        "modules"
-      ],
-      "idempotent": true,
-      "output": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "ready": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "ready"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "ignored": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "ignored"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "error": {
-                "type": "string"
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "error",
-              "message"
-            ],
-            "additionalProperties": false
-          }
-        ]
-      },
-      "parameters": {
-        "type": "object",
-        "required": [
-          "channel",
-          "tool",
-          "ready",
-          "at"
-        ],
-        "properties": {
-          "channel": {
-            "type": "string"
-          },
-          "tool": {
-            "type": "string",
-            "description": "Local tool name, without a module prefix"
-          },
-          "callbackId": {
-            "type": "string"
-          },
-          "statusCallbackId": {
-            "type": "string"
-          },
-          "ready": {
-            "type": "boolean"
-          },
-          "approvalCapable": {
-            "type": "boolean"
-          },
-          "requestAccess": {
-            "type": "boolean",
-            "description": "Ask the owner to authorize this bound channel for notifications and approvals"
-          },
-          "followUpCapable": {
-            "type": "boolean"
-          },
-          "binding": {
-            "type": "string"
-          },
-          "at": {
-            "type": "string"
-          }
-        }
-      }
+    channel: {
+      contract: "delivery",
+      description: "Register the caller's mounted delivery and optional status callbacks. Channel names belong to the registering module.",
+      visibility: ["modules"],
+      idempotent: true,
+      agent: "never",
+      input: z.strictObject({
+        channel: z.string(),
+        tool: z.string().describe("Local tool name, without a module prefix"),
+        callbackId: z.string().optional(),
+        statusCallbackId: z.string().optional(),
+        ready: z.boolean(),
+        approvalCapable: z.boolean().optional(),
+        requestAccess: z.boolean().describe("Ask the owner to authorize this bound channel for notifications and approvals").optional(),
+        followUpCapable: z.boolean().optional(),
+        binding: z.string().optional(),
+        at: z.string(),
+      }),
+      output: z.union([
+        z.strictObject({ ready: z.boolean() }),
+        z.strictObject({ ignored: z.boolean() }),
+        z.strictObject({ error: z.string(), message: z.string() }),
+      ]),
     },
-    {
-      "name": "routing",
-      "agentTool": false,
-      "description": "Read or update notification routing. Use in_app for Web. To request channel access again, first read routing with no arguments, then pass the returned channel name as retryAccess and its receiveRevision. For QQ, use chrona_qqbot. The user still decides the new approval.",
-      "visibility": [
-        "owner"
-      ],
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "primary": {
-            "type": "string"
-          },
-          "allowApprovals": {
-            "type": "boolean"
-          },
-          "approvalRevision": {
-            "type": "string"
-          },
-          "receiveChannel": {
-            "type": "string"
-          },
-          "allowReceiving": {
-            "type": "boolean"
-          },
-          "receiveRevision": {
-            "type": "string"
-          },
-          "retryAccess": {
-            "type": "string"
-          }
-        }
-      },
-      "output": {
-        "anyOf": [
-          {
-            "type": "object",
-            "required": [
-              "primary",
-              "channels",
-              "approvalRevision",
-              "approvalsAllowed"
-            ],
-            "properties": {
-              "primary": {
-                "type": "string"
-              },
-              "approvalRevision": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "approvalsAllowed": {
-                "type": "boolean"
-              },
-              "channels": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "required": [
-                    "name",
-                    "moduleId",
-                    "ready",
-                    "receiving",
-                    "receiveRevision"
-                  ],
-                  "properties": {
-                    "name": {
-                      "type": "string"
-                    },
-                    "moduleId": {
-                      "type": "string"
-                    },
-                    "ready": {
-                      "type": "boolean"
-                    },
-                    "receiving": {
-                      "type": "boolean"
-                    },
-                    "receiveRevision": {
-                      "type": "string"
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "required": [
-              "error",
-              "message"
-            ],
-            "properties": {
-              "error": {
-                "enum": [
-                  "invalid",
-                  "forbidden"
-                ]
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "additionalProperties": false
-          }
-        ]
-      }
+    routing: {
+      agent: "explicit",
+      description: "Read or update notification routing. Use in_app for Web. To request channel access again, first read routing with no arguments, then pass the returned channel name as retryAccess and its receiveRevision. For QQ, use chrona_qqbot. The user still decides the new approval.",
+      input: z.strictObject({
+        primary: z.string().optional(),
+        allowApprovals: z.boolean().optional(),
+        approvalRevision: z.string().optional(),
+        receiveChannel: z.string().optional(),
+        allowReceiving: z.boolean().optional(),
+        receiveRevision: z.string().optional(),
+        retryAccess: z.string().optional(),
+      }),
+      output: z.union([
+        z.strictObject({
+          primary: z.string(),
+          approvalRevision: z.string().nullable(),
+          approvalsAllowed: z.boolean(),
+          channels: z.array(z.strictObject({
+              name: z.string(),
+              moduleId: z.string(),
+              ready: z.boolean(),
+              receiving: z.boolean(),
+              receiveRevision: z.string(),
+            })),
+        }),
+        z.strictObject({ error: z.enum(["invalid", "forbidden"]), message: z.string() }),
+      ]),
     },
-    {
-      "name": "approval-access",
-      "contract": "delivery",
-      "agentTool": false,
-      "description": "Check whether this exact caller is the user-authorized approval channel.",
-      "visibility": [
-        "modules"
-      ],
-      "readOnly": true,
-      "parameters": {
-        "type": "object",
-        "required": [
-          "channel",
-          "binding"
-        ],
-        "properties": {
-          "channel": {
-            "type": "string"
-          },
-          "binding": {
-            "type": "string"
-          }
-        }
-      },
-      "output": {
-        "type": "object",
-        "required": [
-          "allowed"
-        ],
-        "properties": {
-          "allowed": {
-            "type": "boolean"
-          }
-        },
-        "additionalProperties": false
-      }
+    "approval-access": {
+      agent: "explicit",
+      contract: "delivery",
+      description: "Check whether this exact caller is the user-authorized approval channel.",
+      visibility: ["modules"],
+      readOnly: true,
+      input: z.strictObject({ channel: z.string(), binding: z.string() }),
+      output: z.strictObject({ allowed: z.boolean() }),
     },
-    {
-      "name": "follow-up-access",
-      "contract": "delivery",
-      "agentTool": false,
-      "description": "Verify the receiving grant and exact route of a queued original-conversation follow-up. Only its channel may query it.",
-      "visibility": [
-        "modules"
-      ],
-      "readOnly": true,
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "key": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "key"
-        ]
-      },
-      "output": {
-        "type": "object",
-        "properties": {
-          "allowed": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "allowed"
-        ],
-        "additionalProperties": false
-      }
+    "follow-up-access": {
+      agent: "explicit",
+      contract: "delivery",
+      description: "Verify the receiving grant and exact route of a queued original-conversation follow-up. Only its channel may query it.",
+      visibility: ["modules"],
+      readOnly: true,
+      input: z.strictObject({ key: z.string() }),
+      output: z.strictObject({ allowed: z.boolean() }),
     },
-    {
-      "name": "follow-up-status",
-      "contract": "delivery",
-      "agentTool": false,
-      "description": "Read the caller's original conversation notification delivery receipt by its request key.",
-      "visibility": [
-        "modules"
-      ],
-      "idempotent": true,
-      "retainInput": false,
-      "parameters": {
-        "type": "object",
-        "required": [
-          "key"
-        ],
-        "properties": {
-          "key": {
-            "type": "string"
-          }
-        }
-      },
-      "output": {
-        "type": "object",
-        "required": [
-          "receipt",
-          "acceptedAt",
-          "reply",
-          "coveredThrough",
-          "status"
-        ],
-        "properties": {
-          "receipt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "acceptedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "coveredThrough": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "coverageGap": {
-            "type": "boolean"
-          },
-          "reply": {
-            "anyOf": [
-              {
-                "type": "null"
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "value": {
-                    "type": "string",
-                    "enum": [
-                      "start",
-                      "pause",
-                      "cancel"
-                    ]
-                  },
-                  "receivedAt": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "value",
-                  "receivedAt"
-                ],
-                "additionalProperties": false
-              }
-            ]
-          },
-          "status": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      }
+    "follow-up-status": {
+      agent: "explicit",
+      contract: "delivery",
+      description: "Read the caller's original conversation notification delivery receipt by its request key.",
+      visibility: ["modules"],
+      idempotent: true,
+      retainInput: false,
+      input: z.strictObject({ key: z.string() }),
+      output: z.strictObject({
+        receipt: z.string().nullable(),
+        acceptedAt: z.string().nullable(),
+        coveredThrough: z.string().nullable(),
+        coverageGap: z.boolean().optional(),
+        reply: z.union([
+          z.null(),
+          z.strictObject({ value: z.enum(["start", "pause", "cancel"]), receivedAt: z.string() }),
+        ]),
+        status: z.string(),
+      }),
     },
-    {
-      "name": "approval-decision",
-      "contract": "delivery",
-      "agentCallable": false,
-      "agentTool": false,
-      "description": "Forward a one-time owner decision from the authorized channel and account to the kernel.",
-      "visibility": [
-        "modules"
-      ],
-      "parameters": {
-        "type": "object",
-        "required": [
-          "channel",
-          "binding",
-          "approval",
-          "decision"
-        ],
-        "properties": {
-          "channel": {
-            "type": "string"
-          },
-          "binding": {
-            "type": "string"
-          },
-          "approval": {
-            "type": "string"
-          },
-          "decision": {
-            "type": "string",
-            "enum": [
-              "approve",
-              "deny"
-            ]
-          }
-        }
-      },
-      "output": {
-        "type": "object",
-        "required": [
-          "status"
-        ],
-        "properties": {
-          "status": {
-            "enum": [
-              "resolved",
-              "forbidden",
-              "ambiguous",
-              "missing"
-            ]
-          },
-          "title": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      }
+    "approval-decision": {
+      contract: "delivery",
+      description: "Forward a one-time owner decision from the authorized channel and account to the kernel.",
+      visibility: ["modules"],
+      agent: "never",
+      input: z.strictObject({
+        channel: z.string(),
+        binding: z.string(),
+        approval: z.string(),
+        decision: z.enum(["approve", "deny"]),
+      }),
+      output: z.strictObject({ status: z.enum(["resolved", "forbidden", "ambiguous", "missing"]), title: z.string().optional() }),
     },
-    {
-      "name": "list",
-      "contract": "delivery",
-      "description": "Recent notifications, newest first. Set failedOnly to match the failed count, including uncertain deliveries.",
-      "visibility": [
-        "kernel",
-        "owner"
-      ],
-      "idempotent": true,
-      "output": {
-        "type": "object",
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "moduleId": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "sessionId": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "level": {
-                  "type": "string"
-                },
-                "channel": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "status": {
-                  "type": "string"
-                },
-                "title": {
-                  "type": "string"
-                },
-                "body": {
-                  "type": "string"
-                },
-                "format": {
-                  "type": "string",
-                  "enum": [
-                    "text",
-                    "markdown"
-                  ]
-                },
-                "link": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "attempts": {
-                  "type": "integer"
-                },
-                "lastError": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "createdAt": {
-                  "type": "string"
-                },
-                "sentAt": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "feedback": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "id",
-                "moduleId",
-                "sessionId",
-                "level",
-                "channel",
-                "status",
-                "title",
-                "body",
-                "format",
-                "link",
-                "attempts",
-                "lastError",
-                "createdAt",
-                "sentAt",
-                "feedback"
-              ],
-              "additionalProperties": false
-            }
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "limit": {
-            "type": "number"
-          },
-          "failedOnly": {
-            "type": "boolean"
-          }
-        }
-      }
+    list: {
+      contract: "delivery",
+      description: "Recent notifications, newest first. Set failedOnly to match the failed count, including uncertain deliveries.",
+      visibility: ["kernel", "owner"],
+      idempotent: true,
+      input: z.strictObject({ limit: z.number().optional(), failedOnly: z.boolean().optional() }),
+      output: z.strictObject({
+        items: z.array(z.strictObject({
+            id: z.string(),
+            moduleId: z.string().nullable(),
+            sessionId: z.string().nullable(),
+            level: z.string(),
+            channel: z.string().nullable(),
+            status: z.string(),
+            title: z.string(),
+            body: z.string(),
+            format: z.enum(["text", "markdown"]),
+            link: z.string().nullable(),
+            attempts: z.int(),
+            lastError: z.string().nullable(),
+            createdAt: z.string(),
+            sentAt: z.string().nullable(),
+            feedback: z.string().nullable(),
+          })),
+      }),
     },
-    {
-      "name": "counts",
-      "description": "Read-only notification counts: queued includes queued/sending; failed includes failed/uncertain. Does not refresh the channel directory.",
-      "visibility": [
-        "owner"
-      ],
-      "idempotent": true,
-      "sideEffects": [],
-      "output": {
-        "type": "object",
-        "properties": {
-          "queued": {
-            "type": "integer"
-          },
-          "failed": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "queued",
-          "failed"
-        ],
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object"
-      }
+    counts: {
+      description: "Read-only notification counts: queued includes queued/sending; failed includes failed/uncertain. Does not refresh the channel directory.",
+      sideEffects: [],
+      idempotent: true,
+      input: z.strictObject({}),
+      output: z.strictObject({ queued: z.int(), failed: z.int() }),
     },
-    {
-      "name": "status",
-      "contract": "delivery",
-      "description": "Channel readiness and queue counts.",
-      "visibility": [
-        "kernel",
-        "owner"
-      ],
-      "idempotent": true,
-      "output": {
-        "type": "object",
-        "properties": {
-          "chat": {
-            "type": "object",
-            "properties": {
-              "channel": {
-                "type": "string"
-              },
-              "bound": {
-                "type": "boolean"
-              },
-              "sentToday": {
-                "type": "integer"
-              }
-            },
-            "required": [
-              "channel",
-              "bound",
-              "sentToday"
-            ],
-            "additionalProperties": false
-          },
-          "queued": {
-            "type": "integer"
-          },
-          "failed": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "chat",
-          "queued",
-          "failed"
-        ],
-        "additionalProperties": false
-      },
-      "parameters": {
-        "type": "object"
-      }
+    status: {
+      contract: "delivery",
+      description: "Channel readiness and queue counts.",
+      visibility: ["kernel", "owner"],
+      idempotent: true,
+      input: z.strictObject({}),
+      output: z.strictObject({
+        chat: z.strictObject({ channel: z.string(), bound: z.boolean(), sentToday: z.int() }),
+        queued: z.int(),
+        failed: z.int(),
+      }),
     },
-    {
-      "name": "feedback",
-      "contract": "delivery",
-      "agentTool": false,
-      "description": "The user's feedback on a notification.",
-      "visibility": [
-        "kernel",
-        "owner"
-      ],
-      "output": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "notification": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "moduleId": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "sessionId": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "level": {
-                    "type": "string"
-                  },
-                  "channel": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "status": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": "string"
-                  },
-                  "body": {
-                    "type": "string"
-                  },
-                  "format": {
-                    "type": "string",
-                    "enum": [
-                      "text",
-                      "markdown"
-                    ]
-                  },
-                  "link": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "attempts": {
-                    "type": "integer"
-                  },
-                  "lastError": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "createdAt": {
-                    "type": "string"
-                  },
-                  "sentAt": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "feedback": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "id",
-                  "moduleId",
-                  "sessionId",
-                  "level",
-                  "channel",
-                  "status",
-                  "title",
-                  "body",
-                  "format",
-                  "link",
-                  "attempts",
-                  "lastError",
-                  "createdAt",
-                  "sentAt",
-                  "feedback"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "required": [
-              "notification"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "error": {
-                "type": "string"
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "error",
-              "message"
-            ],
-            "additionalProperties": false
-          }
-        ]
-      },
-      "parameters": {
-        "type": "object",
-        "required": [
-          "id",
-          "feedback"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "feedback": {
-            "type": "string",
-            "enum": [
-              "useful",
-              "not_useful"
-            ]
-          }
-        }
-      }
+    feedback: {
+      agent: "explicit",
+      contract: "delivery",
+      description: "The user's feedback on a notification.",
+      visibility: ["kernel", "owner"],
+      input: z.strictObject({ id: z.string(), feedback: z.enum(["useful", "not_useful"]) }),
+      output: z.union([
+        z.strictObject({
+          notification: z.strictObject({
+            id: z.string(),
+            moduleId: z.string().nullable(),
+            sessionId: z.string().nullable(),
+            level: z.string(),
+            channel: z.string().nullable(),
+            status: z.string(),
+            title: z.string(),
+            body: z.string(),
+            format: z.enum(["text", "markdown"]),
+            link: z.string().nullable(),
+            attempts: z.int(),
+            lastError: z.string().nullable(),
+            createdAt: z.string(),
+            sentAt: z.string().nullable(),
+            feedback: z.string().nullable(),
+          }),
+        }),
+        z.strictObject({ error: z.string(), message: z.string() }),
+      ]),
     },
-    {
-      "name": "retry",
-      "contract": "delivery",
-      "agentTool": false,
-      "description": "Queue a failed notification again.",
-      "visibility": [
-        "kernel",
-        "owner"
-      ],
-      "output": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "notification": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "moduleId": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "sessionId": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "level": {
-                    "type": "string"
-                  },
-                  "channel": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "status": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": "string"
-                  },
-                  "body": {
-                    "type": "string"
-                  },
-                  "format": {
-                    "type": "string",
-                    "enum": [
-                      "text",
-                      "markdown"
-                    ]
-                  },
-                  "link": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "attempts": {
-                    "type": "integer"
-                  },
-                  "lastError": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "createdAt": {
-                    "type": "string"
-                  },
-                  "sentAt": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "feedback": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "id",
-                  "moduleId",
-                  "sessionId",
-                  "level",
-                  "channel",
-                  "status",
-                  "title",
-                  "body",
-                  "format",
-                  "link",
-                  "attempts",
-                  "lastError",
-                  "createdAt",
-                  "sentAt",
-                  "feedback"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "required": [
-              "notification"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "error": {
-                "type": "string"
-              },
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "error",
-              "message"
-            ],
-            "additionalProperties": false
-          }
-        ]
-      },
-      "parameters": {
-        "type": "object",
-        "required": [
-          "id"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          }
-        }
-      }
-    }
-  ],
-  "data": {
-    "schema": 2,
-    "migrate": "migrate.ts"
+    retry: {
+      agent: "explicit",
+      contract: "delivery",
+      description: "Queue a failed notification again.",
+      visibility: ["kernel", "owner"],
+      input: z.strictObject({ id: z.string() }),
+      output: z.union([
+        z.strictObject({
+          notification: z.strictObject({
+            id: z.string(),
+            moduleId: z.string().nullable(),
+            sessionId: z.string().nullable(),
+            level: z.string(),
+            channel: z.string().nullable(),
+            status: z.string(),
+            title: z.string(),
+            body: z.string(),
+            format: z.enum(["text", "markdown"]),
+            link: z.string().nullable(),
+            attempts: z.int(),
+            lastError: z.string().nullable(),
+            createdAt: z.string(),
+            sentAt: z.string().nullable(),
+            feedback: z.string().nullable(),
+          }),
+        }),
+        z.strictObject({ error: z.string(), message: z.string() }),
+      ]),
+    },
   },
-  "tests": [
-    "test.ts",
-    "format-test.ts"
-  ],
-  "metadata": {
-    "schema": 1,
-    "title": "Notifications",
-    "titleZh": "通知",
-    "description": "统一管理通知、免打扰时段和投递渠道。",
-    "descriptionEn": "Manage notifications, quiet hours, and delivery channels.",
-    "category": "Productivity",
-    "categoryZh": "效率工具",
-    "icon": "bell"
-  }
-};
+
+  build: { tests: ["test.ts", "format-test.ts"] },
+
+  metadata: {
+    schema: 1,
+    title: "Notifications",
+    titleZh: "通知",
+    description: "统一管理通知、免打扰时段和投递渠道。",
+    descriptionEn: "Manage notifications, quiet hours, and delivery channels.",
+    category: "Productivity",
+    categoryZh: "效率工具",
+    icon: "bell"
+  },
+});
